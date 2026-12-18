@@ -1,0 +1,10 @@
+wear-app/.gradle/
+wear-app/build/
+wear-app/app/build/
+wear-app/local.properties
+ios-companion/build/
+ios-companion/Payload/
+ios-companion/*.xcodeproj/
+ios-companion/*.ipa
+dist/
+.tools/

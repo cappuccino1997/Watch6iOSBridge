@@ -1,0 +1,61 @@
+name: Build iOS Companion IPA (Cloud Mac)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      enable_healthkit:
+        description: 'Bật native HealthKit (chỉ dùng nếu có Paid Apple Developer Account $99/năm; để false cho Free Apple ID / Sideloadly)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 which xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+
+      - name: Generate Xcode Project
+        working-directory: ios-companion
+        run: xcodegen generate
+
+      - name: Build unsigned iOS .app
+        working-directory: ios-companion
+        run: |
+          SWIFT_EXTRA_FLAGS=""
+          if [ "${{ inputs.enable_healthkit }}" = "true" ]; then
+            SWIFT_EXTRA_FLAGS="-DENABLE_HEALTHKIT"
+          fi
+          xcodebuild \
+            -project Watch6Companion.xcodeproj \
+            -scheme Watch6Companion \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            OTHER_SWIFT_FLAGS="$(inherited) ${SWIFT_EXTRA_FLAGS}" \
+            DEVELOPMENT_TEAM="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package Watch6Companion-iOS-unsigned.ipa
+        working-directory: ios-companion
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/Watch6Companion.app Payload/
+          zip -r Watch6Companion-iOS-unsigned.ipa Payload
+
+      - name: Upload .ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Watch6Companion-iOS-unsigned
+          path: ios-companion/Watch6Companion-iOS-unsigned.ipa

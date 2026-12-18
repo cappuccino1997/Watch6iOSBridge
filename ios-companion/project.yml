@@ -1,0 +1,48 @@
+name: Watch6Companion
+options:
+  bundleIdPrefix: com.nlstudio
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    PRODUCT_NAME: Watch6Companion
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    INFOPLIST_FILE: Info.plist
+    GENERATE_INFOPLIST_FILE: NO
+targets:
+  Watch6Companion:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Watch6 Bridge
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIBackgroundModes:
+          - bluetooth-central
+          - audio
+        NSBluetoothAlwaysUsageDescription: "Ứng dụng cần Bluetooth để kết nối ngầm 24/7 với Galaxy Watch 6."
+        NSCalendarsUsageDescription: "Đồng bộ sự kiện lịch sắp tới lên màn hình Galaxy Watch 6."
+        NSCalendarsFullAccessUsageDescription: "Đồng bộ sự kiện lịch sắp tới lên màn hình Galaxy Watch 6."
+        NSHealthShareUsageDescription: "Đọc dữ liệu sức khỏe nếu bật HealthKit."
+        NSHealthUpdateUsageDescription: "Lưu nhịp tim và bước chân từ Galaxy Watch 6 vào Apple Health."
+        LSApplicationQueriesSchemes:
+          - shortcuts
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nlstudio.watch6companion
+schemes:
+  Watch6Companion:
+    build:
+      targets:
+        Watch6Companion: all
