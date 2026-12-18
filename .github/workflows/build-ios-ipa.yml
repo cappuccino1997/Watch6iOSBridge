@@ -50,8 +50,17 @@ jobs:
       - name: Package Watch6Companion-iOS-unsigned.ipa
         working-directory: ios-companion
         run: |
+          APP_DIR="build/Build/Products/Release-iphoneos/Watch6Companion.app"
+          if [ ! -f "$APP_DIR/Assets.car" ]; then
+            echo "ERROR: Assets.car missing in compiled .app bundle!"
+            ls -la "$APP_DIR"
+            exit 1
+          fi
+          echo "=== Verifying CFBundleIcons in compiled Info.plist ==="
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP_DIR/Info.plist"
+          ls -lh "$APP_DIR"/AppIcon*.png "$APP_DIR/Assets.car" || true
           mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/Watch6Companion.app Payload/
+          cp -r "$APP_DIR" Payload/
           zip -r Watch6Companion-iOS-unsigned.ipa Payload
 
       - name: Upload .ipa Artifact

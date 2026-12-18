@@ -100,7 +100,8 @@ $perms = @(
     "android.permission.BLUETOOTH_SCAN",
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.BODY_SENSORS",
-    "android.permission.ACTIVITY_RECOGNITION"
+    "android.permission.ACTIVITY_RECOGNITION",
+    "android.permission.health.READ_HEART_RATE"
 )
 foreach ($p in $perms) {
     & $adb -s $targetSerial shell pm grant $pkg $p 2>$null

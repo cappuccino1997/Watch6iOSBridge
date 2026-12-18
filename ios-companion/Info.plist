@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>shortcuts</string>
@@ -34,6 +34,8 @@
 	<string>Đọc dữ liệu sức khỏe nếu bật HealthKit.</string>
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>Lưu nhịp tim và bước chân từ Galaxy Watch 6 vào Apple Health.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Lấy thời tiết chính xác theo vị trí hiện tại để hiển thị trên Galaxy Watch 6.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>

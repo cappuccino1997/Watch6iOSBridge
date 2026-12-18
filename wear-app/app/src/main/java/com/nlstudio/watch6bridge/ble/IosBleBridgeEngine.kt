@@ -118,6 +118,16 @@ class IosBleBridgeEngine(
                 } else {
                     connectGattClient(target)
                 }
+            } else if (state == BluetoothDevice.BOND_NONE) {
+                Log.w(TAG, "Bond removed or failed with ${target.address}")
+                refreshBondedDevices()
+                BridgeStateRepository.update {
+                    it.copy(
+                        isAncsReady = false,
+                        isAmsReady = false,
+                        statusNote = "Chưa ghép đôi ANCS — Mở Bluetooth iPhone > chọn đồng hồ để ghép đôi"
+                    )
+                }
             }
         }
     }
@@ -171,6 +181,14 @@ class IosBleBridgeEngine(
                 descriptor.characteristic.uuid == BleUuids.CHAR_CMD_TX
             ) {
                 BridgeStateRepository.update { it.copy(isCompanionConnected = true) }
+                if (descriptor.characteristic.uuid == BleUuids.CHAR_HEALTH_TX &&
+                    value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                ) {
+                    mainHandler.postDelayed({
+                        val s = BridgeStateRepository.state.value
+                        sendHealthMetrics(s.heartRateBpm, s.stepCount)
+                    }, 150L)
+                }
             } else if (descriptor.characteristic.uuid == BleUuids.HID_REPORT_CHAR) {
                 val enabled = value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                 BridgeStateRepository.update { it.copy(isHidReady = enabled || it.isHidReady) }
@@ -250,21 +268,12 @@ class IosBleBridgeEngine(
                         statusNote = "Đã kết nối! Đang kích hoạt ANCS & Nhạc..."
                     )
                 }
-                // Trigger bonding if not yet bonded and wait for BOND_BONDED before encrypted ANCS/AMS writes
-                if (gatt.device.bondState != BluetoothDevice.BOND_BONDED) {
-                    if (gatt.device.bondState == BluetoothDevice.BOND_NONE) {
-                        gatt.device.createBond()
-                    }
-                    BridgeStateRepository.update {
-                        it.copy(statusNote = "Đang ghép đôi... Bấm 'Ghép đôi' trên iPhone & Đồng hồ")
-                    }
-                } else {
-                    clearGattQueue()
-                    enqueueGatt {
-                        if (!gatt.requestMtu(512)) {
-                            nextGattOp()
-                            gatt.discoverServices()
-                        }
+                // Always discover ANCS/AMS immediately; let iOS initiate clean LE pairing on encrypted access
+                clearGattQueue()
+                enqueueGatt {
+                    if (!gatt.requestMtu(512)) {
+                        nextGattOp()
+                        gatt.discoverServices()
                     }
                 }
                 hidController.connectHost(gatt.device)
@@ -352,9 +361,17 @@ class IosBleBridgeEngine(
             val charUuid = descriptor.characteristic.uuid
             Log.i(TAG, "onDescriptorWrite $charUuid status=$status")
             if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
-                status == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION
+                status == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION ||
+                status == 137
             ) {
-                gatt.device.createBond()
+                BridgeStateRepository.update {
+                    it.copy(statusNote = "Chờ iPhone ghép đôi... Bấm 'Ghép đôi' trên iPhone & Đồng hồ")
+                }
+                mainHandler.postDelayed({
+                    if (gatt.device.bondState == BluetoothDevice.BOND_NONE) {
+                        createBondLeOnly(gatt.device)
+                    }
+                }, 2000L)
             } else if (status == BluetoothGatt.GATT_SUCCESS) {
                 when (charUuid) {
                     BleUuids.ANCS_NOTIFICATION_SOURCE -> {
@@ -464,14 +481,23 @@ class IosBleBridgeEngine(
 
     fun triggerCameraShutter(): Boolean {
         val hidSent = hidController.triggerCameraShutter()
-        if (hidSent) return true
-
-        val hogpSent = triggerHogpGattShutter()
-        if (!hogpSent) {
-            // Fallback: notify Companion app if connected
-            sendPhoneCommand("SHUTTER")
-        }
+        val hogpSent = if (hidSent) true else triggerHogpGattShutter()
+        // Also notify Companion app for diagnostics/status visibility
+        sendPhoneCommand("SHUTTER")
         return hogpSent
+    }
+
+    private fun createBondLeOnly(device: BluetoothDevice) {
+        try {
+            val method = BluetoothDevice::class.java.getMethod("createBond", Int::class.javaPrimitiveType)
+            method.invoke(device, BluetoothDevice.TRANSPORT_LE)
+        } catch (_: Throwable) {
+            try {
+                device.createBond()
+            } catch (t: Throwable) {
+                Log.w(TAG, "createBondLeOnly failed: ${t.message}")
+            }
+        }
     }
 
     private fun triggerHogpGattShutter(): Boolean {
@@ -772,6 +798,34 @@ class IosBleBridgeEngine(
     private fun handleCompanionSyncPayload(value: ByteArray) {
         try {
             val json = JSONObject(String(value, Charsets.UTF_8))
+            val action = json.optString("action", "")
+            when (action) {
+                "REQ_HEALTH" -> {
+                    val s = BridgeStateRepository.state.value
+                    sendHealthMetrics(s.heartRateBpm, s.stepCount)
+                    return
+                }
+                "TEST_ALERT" -> {
+                    val uid = (System.currentTimeMillis() % 100000).toInt()
+                    val notif = IosNotification(
+                        uid = uid,
+                        appId = "com.nlstudio.watch6companion",
+                        appName = "iPhone 13 Pro Max",
+                        title = json.optString("title", "Kết nối 2 chiều OK!"),
+                        subtitle = "",
+                        message = json.optString("message", "Thông báo thử từ ứng dụng Watch6 Bridge trên iPhone."),
+                        timestampMs = System.currentTimeMillis(),
+                        categoryId = 0,
+                        hasPositiveAction = false,
+                        hasNegativeAction = false,
+                        positiveLabel = "Mở",
+                        negativeLabel = "Xóa"
+                    )
+                    BridgeStateRepository.addNotification(notif)
+                    listener.onIosNotificationPosted(notif, isPreExisting = false)
+                    return
+                }
+            }
             val battery = if (json.has("battery")) json.getInt("battery") else null
             val weather = json.optString("weather", "")
             val nextEvent = json.optString("nextEvent", "")

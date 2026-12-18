@@ -49,10 +49,12 @@ class WatchHealthTracker(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
+        var shouldPushImmediately = false
         when (event.sensor.type) {
             Sensor.TYPE_HEART_RATE -> {
                 val bpm = event.values.firstOrNull()?.toInt() ?: 0
                 if (bpm > 0) {
+                    if (lastHr == 0) shouldPushImmediately = true
                     lastHr = bpm
                     BridgeStateRepository.update { it.copy(heartRateBpm = bpm) }
                 }
@@ -60,6 +62,7 @@ class WatchHealthTracker(
             Sensor.TYPE_STEP_COUNTER -> {
                 val steps = event.values.firstOrNull()?.toInt() ?: 0
                 if (steps >= 0) {
+                    if (lastSteps == 0 && steps > 0) shouldPushImmediately = true
                     lastSteps = steps
                     BridgeStateRepository.update { it.copy(stepCount = steps) }
                 }
@@ -67,7 +70,7 @@ class WatchHealthTracker(
         }
 
         val now = System.currentTimeMillis()
-        if (now - lastPushMs >= 30_000L && (lastHr > 0 || lastSteps > 0)) {
+        if ((shouldPushImmediately || now - lastPushMs >= 30_000L) && (lastHr > 0 || lastSteps > 0)) {
             lastPushMs = now
             onMetricsSampled(lastHr, lastSteps)
         }

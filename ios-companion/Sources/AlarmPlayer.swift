@@ -1,19 +1,21 @@
 import Foundation
 import AVFoundation
+import AudioToolbox
 
-/// Generates and loops a loud dual-tone siren WAV buffer in memory so Find My iPhone
-/// works reliably in background without external audio files.
+/// Generates and loops a loud dual-tone siren WAV buffer in memory with continuous vibration
+/// so Find My iPhone works reliably even in background.
 final class AlarmPlayer: ObservableObject {
     static let shared = AlarmPlayer()
 
     @Published private(set) var isPlaying = false
     private var player: AVAudioPlayer?
+    private var vibrationTimer: Timer?
 
     func startAlarm() {
         if isPlaying { return }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setCategory(.playback, mode: .default, options: [.duckOthers])
             try session.setActive(true)
 
             let wavData = generateSirenWav(durationSeconds: 1.2, sampleRate: 22050)
@@ -23,8 +25,14 @@ final class AlarmPlayer: ObservableObject {
             audioPlayer.prepareToPlay()
             audioPlayer.play()
             self.player = audioPlayer
+
             DispatchQueue.main.async {
                 self.isPlaying = true
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                self.vibrationTimer?.invalidate()
+                self.vibrationTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { _ in
+                    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                }
             }
         } catch {
             print("AlarmPlayer error: \(error)")
@@ -36,6 +44,8 @@ final class AlarmPlayer: ObservableObject {
         player = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         DispatchQueue.main.async {
+            self.vibrationTimer?.invalidate()
+            self.vibrationTimer = nil
             self.isPlaying = false
         }
     }

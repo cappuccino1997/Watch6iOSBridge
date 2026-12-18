@@ -46,7 +46,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requiredPermissions(): Array<String> {
-        val list = mutableListOf(Manifest.permission.BODY_SENSORS)
+        val list = mutableListOf(
+            Manifest.permission.BODY_SENSORS,
+            Manifest.permission.ACTIVITY_RECOGNITION
+        )
+        try {
+            packageManager.getPermissionInfo("android.permission.health.READ_HEART_RATE", 0)
+            list.add("android.permission.health.READ_HEART_RATE")
+        } catch (_: Throwable) {
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             list.add(Manifest.permission.BLUETOOTH_CONNECT)
             list.add(Manifest.permission.BLUETOOTH_ADVERTISE)

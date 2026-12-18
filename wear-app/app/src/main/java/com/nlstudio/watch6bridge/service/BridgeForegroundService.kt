@@ -94,7 +94,7 @@ class BridgeForegroundService : Service(), BridgeEventListener {
         startAsForeground()
 
         bleEngine.start()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BODY_SENSORS) == PackageManager.PERMISSION_GRANTED) {
+        if (hasHealthSensorPermission()) {
             healthTracker.start()
         }
 
@@ -289,6 +289,13 @@ class BridgeForegroundService : Service(), BridgeEventListener {
         } else {
             true
         }
+    }
+
+    private fun hasHealthSensorPermission(): Boolean {
+        val body = ContextCompat.checkSelfPermission(this, Manifest.permission.BODY_SENSORS) == PackageManager.PERMISSION_GRANTED
+        val activity = ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
+        val heart = ContextCompat.checkSelfPermission(this, "android.permission.health.READ_HEART_RATE") == PackageManager.PERMISSION_GRANTED
+        return body || activity || heart
     }
 
     private fun canPostNotifications(): Boolean {
