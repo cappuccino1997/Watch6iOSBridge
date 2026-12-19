@@ -150,9 +150,10 @@ class IosBleBridgeEngine(
                     }
                     // Follow-up check 4s later in case user taps "Allow" slightly after bond
                     bleHandler.postDelayed({
-                        if (!BridgeStateRepository.current.isAncsReady && iphoneGatt != null) {
+                        val currentGatt = iphoneGatt
+                        if (!BridgeStateRepository.current.isAncsReady && currentGatt != null) {
                             Log.i(TAG, "Re-discovering services after bond for ANCS readiness")
-                            iphoneGatt?.discoverServices()
+                            subscribeServicesInternal(currentGatt, rediscover = true)
                         }
                     }, 4000L)
                 } else {
@@ -388,9 +389,13 @@ class IosBleBridgeEngine(
                     BridgeStateRepository.update {
                         it.copy(ancsLastError = "discoverServices lỗi $status")
                     }
+                    nextGattOp()
                     return@post
                 }
                 Log.i(TAG, "Discovered ${gatt.services.size} GATT services on iPhone")
+                // Release any pending discoverServices() queue slot so ANCS/AMS subscribe immediately
+                bleHandler.removeCallbacks(gattOpTimeoutRunnable)
+                isGattBusy = false
                 subscribeAncsAndAms(gatt)
             }
         }
@@ -559,7 +564,10 @@ class IosBleBridgeEngine(
             val cp = gatt.getService(BleUuids.ANCS_SERVICE)
                 ?.getCharacteristic(BleUuids.ANCS_CONTROL_POINT) ?: return@post
             val cmd = ancsAssembler.buildPerformActionCommand(uid, positive)
-            enqueueGatt { writeCharacteristicCompat(gatt, cp, cmd) }
+            enqueueGatt {
+                lastControlPointWriteUid = null
+                writeCharacteristicCompat(gatt, cp, cmd)
+            }
         }
     }
 
