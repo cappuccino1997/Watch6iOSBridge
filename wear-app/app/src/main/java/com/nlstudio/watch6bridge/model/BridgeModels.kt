@@ -1,9 +1,8 @@
 package com.nlstudio.watch6bridge.model
 
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.CopyOnWriteArraySet
 
 data class IosNotification(
     val uid: Int,
@@ -56,6 +55,11 @@ data class BridgeUiState(
     val isAmsReady: Boolean = false,
     val isCompanionConnected: Boolean = false,
     val isHidReady: Boolean = false,
+    val isAdvertising: Boolean = false,
+    val bondStateLabel: String = "Chưa ghép đôi",
+    val ancsRawEventsCount: Int = 0,
+    val ancsDeliveredCount: Int = 0,
+    val ancsLastError: String = "",
     val skipPreExistingNotifications: Boolean = true,
     val activeIncomingCall: IosNotification? = null,
     val notifications: List<IosNotification> = emptyList(),
@@ -100,7 +104,6 @@ object IosAppMapper {
     fun resolveAppName(bundleId: String): String {
         if (bundleId.isBlank()) return "iPhone"
         bundleMap[bundleId]?.let { return it }
-        // Case-insensitive partial fallback for common Vietnamese banks & messaging apps
         val lower = bundleId.lowercase()
         return when {
             "zalo" in lower -> "Zalo"
@@ -126,16 +129,65 @@ object IosAppMapper {
     }
 }
 
+/**
+ * Zero-dependency thread-safe state store with coalesced main-thread UI dispatch (~120ms).
+ * Keeps UI buttery smooth even under rapid BLE notification or sensor bursts.
+ */
 object BridgeStateRepository {
-    private val _state = MutableStateFlow(BridgeUiState())
-    val state: StateFlow<BridgeUiState> = _state.asStateFlow()
+    private const val DISPATCH_COALESCE_MS = 120L
 
-    fun update(transform: (BridgeUiState) -> BridgeUiState) {
-        _state.update(transform)
+    private val lock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val listeners = CopyOnWriteArraySet<(BridgeUiState) -> Unit>()
+
+    @Volatile
+    private var currentState = BridgeUiState()
+
+    @Volatile
+    private var dispatchScheduled = false
+
+    private val dispatchRunnable = Runnable {
+        dispatchScheduled = false
+        val snapshot = currentState
+        for (listener in listeners) {
+            listener(snapshot)
+        }
+    }
+
+    val current: BridgeUiState
+        get() = currentState
+
+    fun addListener(listener: (BridgeUiState) -> Unit) {
+        listeners.add(listener)
+        val snapshot = currentState
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            listener(snapshot)
+        } else {
+            mainHandler.post { listener(currentState) }
+        }
+    }
+
+    fun removeListener(listener: (BridgeUiState) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    fun update(immediate: Boolean = false, transform: (BridgeUiState) -> BridgeUiState) {
+        val changed: Boolean
+        synchronized(lock) {
+            val prev = currentState
+            val next = transform(prev)
+            changed = next != prev
+            if (changed) {
+                currentState = next
+            }
+        }
+        if (changed) {
+            scheduleDispatch(immediate)
+        }
     }
 
     fun addNotification(notification: IosNotification) {
-        _state.update { current ->
+        update(immediate = true) { current ->
             val updatedList = (listOf(notification) + current.notifications.filterNot { it.uid == notification.uid })
                 .take(40)
             val call = if (notification.categoryId == 1) notification else current.activeIncomingCall
@@ -147,7 +199,7 @@ object BridgeStateRepository {
     }
 
     fun removeNotification(uid: Int) {
-        _state.update { current ->
+        update(immediate = true) { current ->
             current.copy(
                 notifications = current.notifications.filterNot { it.uid == uid },
                 activeIncomingCall = if (current.activeIncomingCall?.uid == uid) null else current.activeIncomingCall
@@ -156,6 +208,24 @@ object BridgeStateRepository {
     }
 
     fun clearAllNotifications() {
-        _state.update { it.copy(notifications = emptyList(), activeIncomingCall = null) }
+        update(immediate = true) {
+            it.copy(notifications = emptyList(), activeIncomingCall = null)
+        }
+    }
+
+    private fun scheduleDispatch(immediate: Boolean) {
+        if (listeners.isEmpty()) return
+        if (immediate) {
+            mainHandler.removeCallbacks(dispatchRunnable)
+            dispatchScheduled = true
+            mainHandler.post(dispatchRunnable)
+            return
+        }
+        synchronized(lock) {
+            if (!dispatchScheduled) {
+                dispatchScheduled = true
+                mainHandler.postDelayed(dispatchRunnable, DISPATCH_COALESCE_MS)
+            }
+        }
     }
 }

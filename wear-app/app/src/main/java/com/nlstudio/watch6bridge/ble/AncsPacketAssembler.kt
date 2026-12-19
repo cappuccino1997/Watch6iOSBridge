@@ -45,8 +45,12 @@ data class ParsedAncsAttributes(
 )
 
 /**
- * Pure Kotlin ANCS protocol codec & multi-chunk Data Source reassembler.
- * Handles fragmented BLE MTU notifications without corrupting multi-byte UTF-8 Vietnamese text.
+ * Pure Kotlin ANCS protocol codec & deadlock-free Data Source reassembler.
+ *
+ * CRITICAL SPEC COMPLIANCE (Apple ANCS Table 3-5):
+ * ONLY Title (1), Subtitle (2), and Message (3) take a 2-byte little-endian max-length parameter.
+ * AppIdentifier (0), Date (5), PositiveActionLabel (6), and NegativeActionLabel (7) MUST NOT
+ * include length bytes — otherwise iOS rejects the command with 0xA1 (Invalid Parameter).
  */
 class AncsPacketAssembler {
     private data class PendingRequest(
@@ -80,20 +84,20 @@ class AncsPacketAssembler {
             pendingByUid[uid] = PendingRequest(attrs)
         }
 
-        val out = ByteArrayOutputStream()
+        val out = ByteArrayOutputStream(32)
         out.write(CMD_GET_NOTIFICATION_ATTRIBUTES)
-        val uidBytes = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(uid).array()
-        out.write(uidBytes)
+        out.write(uid and 0xFF)
+        out.write((uid shr 8) and 0xFF)
+        out.write((uid shr 16) and 0xFF)
+        out.write((uid shr 24) and 0xFF)
 
         for (attr in attrs) {
             out.write(attr)
+            // Apple ANCS spec: ONLY Title (1), Subtitle (2), and Message (3) take a 2-byte max length!
             val maxLen = when (attr) {
-                ATTR_APP_ID -> null
-                ATTR_TITLE -> 96
-                ATTR_SUBTITLE -> 64
-                ATTR_MESSAGE -> 512
-                ATTR_DATE -> null
-                ATTR_POSITIVE_LABEL, ATTR_NEGATIVE_LABEL -> 32
+                ATTR_TITLE -> MAX_TITLE_LEN
+                ATTR_SUBTITLE -> MAX_SUBTITLE_LEN
+                ATTR_MESSAGE -> MAX_MESSAGE_LEN
                 else -> null
             }
             if (maxLen != null) {
@@ -105,19 +109,38 @@ class AncsPacketAssembler {
     }
 
     fun buildPerformActionCommand(uid: Int, positive: Boolean): ByteArray {
-        return ByteBuffer.allocate(6)
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .put(CMD_PERFORM_NOTIFICATION_ACTION.toByte())
-            .putInt(uid)
-            .put(if (positive) ACTION_POSITIVE.toByte() else ACTION_NEGATIVE.toByte())
-            .array()
+        return byteArrayOf(
+            CMD_PERFORM_NOTIFICATION_ACTION.toByte(),
+            (uid and 0xFF).toByte(),
+            ((uid shr 8) and 0xFF).toByte(),
+            ((uid shr 16) and 0xFF).toByte(),
+            ((uid shr 24) and 0xFF).toByte(),
+            (if (positive) ACTION_POSITIVE else ACTION_NEGATIVE).toByte()
+        )
+    }
+
+    @Synchronized
+    fun cancelPending(uid: Int) {
+        pendingByUid.remove(uid)
+        if (activeUid == uid) {
+            activeUid = null
+        }
     }
 
     @Synchronized
     fun onDataSourceChunk(chunk: ByteArray): ParsedAncsAttributes? {
         if (chunk.isEmpty()) return null
 
-        // Determine whether this chunk starts a new GetNotificationAttributes response or continues one
+        // Stale recovery: if a brand-new response header arrives for another pending UID while
+        // the previous UID is still incomplete, discard the stalled UID and switch cleanly.
+        if (chunk.size >= 5 && (chunk[0].toInt() and 0xFF) == CMD_GET_NOTIFICATION_ATTRIBUTES) {
+            val headerUid = ByteBuffer.wrap(chunk, 1, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            if (pendingByUid.containsKey(headerUid) && activeUid != headerUid) {
+                activeUid?.let { pendingByUid.remove(it) }
+                activeUid = headerUid
+            }
+        }
+
         var targetUid = activeUid
         if (targetUid == null) {
             if (chunk.size < 5 || (chunk[0].toInt() and 0xFF) != CMD_GET_NOTIFICATION_ATTRIBUTES) {
@@ -135,6 +158,14 @@ class AncsPacketAssembler {
             activeUid = null
             return null
         }
+
+        // Guard against malformed / runaway streams
+        if (req.buffer.size() + chunk.size > MAX_RESPONSE_BYTES) {
+            pendingByUid.remove(targetUid)
+            activeUid = null
+            return null
+        }
+
         req.buffer.write(chunk)
 
         val parsed = tryParseComplete(targetUid, req.buffer.toByteArray(), req.expectedAttrIds)
@@ -162,24 +193,21 @@ class AncsPacketAssembler {
         if (respUid != uid) return null
 
         var offset = 5
-        val values = mutableMapOf<Int, String>()
+        val values = HashMap<Int, String>(expectedAttrIds.size)
         var parsedCount = 0
 
         while (parsedCount < expectedAttrIds.size) {
             if (offset + 3 > bytes.size) {
-                // Incomplete header — wait for next BLE packet
                 return null
             }
             val attrId = bytes[offset].toInt() and 0xFF
-            val len = ((bytes[offset + 1].toInt() and 0xFF)) or
+            val len = (bytes[offset + 1].toInt() and 0xFF) or
                 ((bytes[offset + 2].toInt() and 0xFF) shl 8)
             offset += 3
             if (offset + len > bytes.size) {
-                // Incomplete UTF-8 attribute payload — wait for next BLE packet
                 return null
             }
-            val text = String(bytes, offset, len, Charsets.UTF_8)
-            values[attrId] = text
+            values[attrId] = if (len > 0) String(bytes, offset, len, Charsets.UTF_8) else ""
             offset += len
             parsedCount++
         }
@@ -210,5 +238,10 @@ class AncsPacketAssembler {
 
         const val ACTION_POSITIVE = 0
         const val ACTION_NEGATIVE = 1
+
+        private const val MAX_TITLE_LEN = 96
+        private const val MAX_SUBTITLE_LEN = 64
+        private const val MAX_MESSAGE_LEN = 512
+        private const val MAX_RESPONSE_BYTES = 4096
     }
 }

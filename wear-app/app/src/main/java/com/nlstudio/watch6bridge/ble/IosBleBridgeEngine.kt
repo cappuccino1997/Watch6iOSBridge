@@ -12,14 +12,14 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
 import com.nlstudio.watch6bridge.model.*
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.ArrayDeque
+import java.util.UUID
 
 interface BridgeEventListener {
     fun onIosNotificationPosted(notification: IosNotification, isPreExisting: Boolean)
@@ -27,41 +27,65 @@ interface BridgeEventListener {
 }
 
 /**
- * Dual-role BLE Engine for Galaxy Watch 6 <-> iPhone 13 Pro Max:
- *  - Set 1 Advertise: 0x1812 (HID) + ANCS Service Solicitation UUID (<= 25 bytes, fits 31B limit)
- *  - Set 2 Advertise: Custom Bridge Service UUID (A0E10001-...) for iOS Companion App
- *  - GATT Server: Exposes Health TX, Sync RX, and Command TX characteristics
- *  - GATT Client: Connects to iPhone ANCS, AMS, and Current Time Service via serialized queue
+ * Ultra-light Single-RPA Pure-BLE Engine for Galaxy Watch 6 <-> iPhone 13 Pro Max.
+ *
+ * Key architecture wins over v1.x:
+ *  - Runs ALL BLE, GATT queue, ANCS fetch queue, and JSON parsing on a background HandlerThread.
+ *  - Uses ONE unified BLE advertising set (single RPA):
+ *      AdvData:      HID (0x1812) + ANCS Solicitation (0x15, 7905F431-...)  [25 bytes <= 31B]
+ *      ScanResponse: Custom Bridge Service (A0E10001-...)                   [18 bytes <= 31B]
+ *    So whether iOS connects via Watch6 Bridge app OR Settings > Bluetooth, iOS always sees ANCS Solicitation!
+ *  - Removes Classic BR/EDR BluetoothHidDevice collision; uses pure BLE HOGP over GATT for camera shutter.
+ *  - Strictly serializes ANCS GetNotificationAttributes requests (1 in-flight UID at a time)
+ *    with a 1800ms watchdog and write-error recovery so Data Source never deadlocks.
  */
 @SuppressLint("MissingPermission")
 class IosBleBridgeEngine(
     private val context: Context,
+    private val bleHandler: Handler,
     private val listener: BridgeEventListener
 ) {
     private val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val adapter: BluetoothAdapter? = btManager.adapter
     private val advertiser: BluetoothLeAdvertiser? get() = adapter?.bluetoothLeAdvertiser
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var gattServer: BluetoothGattServer? = null
     private var iphoneGatt: BluetoothGatt? = null
     private var connectedDevice: BluetoothDevice? = null
 
     private val ancsAssembler = AncsPacketAssembler()
-    private val eventMetaByUid = mutableMapOf<Int, AncsNotificationEvent>()
-    private val hidController = HidShutterController(context, adapter) { ready ->
-        BridgeStateRepository.update { it.copy(isHidReady = ready) }
-    }
+    private val ancsFetchQueue = ArrayDeque<AncsNotificationEvent>()
+    private var inFlightAncsEvent: AncsNotificationEvent? = null
+    private var lastControlPointWriteUid: Int? = null
 
-    private val gattQueue = ConcurrentLinkedQueue<() -> Unit>()
+    private val gattQueue = ArrayDeque<() -> Unit>()
     private var isGattBusy = false
     private var isStarted = false
 
     private var primaryAdvertiseCallback: AdvertiseCallback? = null
-    private var companionAdvertiseCallback: AdvertiseCallback? = null
     private var isHogpRegistered = false
     private var isBondReceiverRegistered = false
     private var hogpInputReportChar: BluetoothGattCharacteristic? = null
+
+    private val ancsTimeoutRunnable = Runnable {
+        val stuck = inFlightAncsEvent
+        if (stuck != null) {
+            Log.w(TAG, "ANCS fetch timeout for uid=${stuck.uid}; recovering queue")
+            ancsAssembler.cancelPending(stuck.uid)
+            inFlightAncsEvent = null
+            BridgeStateRepository.update {
+                it.copy(ancsLastError = "Timeout lấy nội dung tin #${stuck.uid}")
+            }
+            pumpAncsFetchQueue()
+        }
+    }
+
+    private val gattOpTimeoutRunnable = Runnable {
+        if (isGattBusy) {
+            Log.w(TAG, "GATT op timed out; advancing queue")
+            nextGattOp()
+        }
+    }
 
     private val hogpReportMap = byteArrayOf(
         0x05.toByte(), 0x0C.toByte(), // Usage Page (Consumer)
@@ -92,12 +116,29 @@ class IosBleBridgeEngine(
                 intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
             }
             val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
-            val target = device ?: connectedDevice ?: return
-            if (connectedDevice != null && target.address != connectedDevice?.address) return
+            bleHandler.post { handleBondStateChanged(device, state) }
+        }
+    }
 
-            if (state == BluetoothDevice.BOND_BONDED) {
+    private fun handleBondStateChanged(device: BluetoothDevice?, state: Int) {
+        val target = device ?: connectedDevice ?: return
+        if (connectedDevice != null && target.address != connectedDevice?.address) return
+
+        when (state) {
+            BluetoothDevice.BOND_BONDING -> {
+                BridgeStateRepository.update(immediate = true) {
+                    it.copy(
+                        bondStateLabel = "Đang ghép đôi...",
+                        statusNote = "Bấm 'Ghép đôi' trên iPhone & Đồng hồ"
+                    )
+                }
+            }
+            BluetoothDevice.BOND_BONDED -> {
                 Log.i(TAG, "Bond completed with ${target.address}, subscribing ANCS/AMS...")
-                refreshBondedDevices()
+                refreshBondedDevicesInternal()
+                BridgeStateRepository.update(immediate = true) {
+                    it.copy(bondStateLabel = "Đã ghép đôi")
+                }
                 val gatt = iphoneGatt
                 if (gatt != null) {
                     clearGattQueue()
@@ -107,25 +148,26 @@ class IosBleBridgeEngine(
                             gatt.discoverServices()
                         }
                     }
-                    // Follow-up check 4s later in case user taps "Allow" on iOS Share System Notifications slightly after bond
-                    mainHandler.postDelayed({
-                        val currentState = BridgeStateRepository.state.value
-                        if (!currentState.isAncsReady && iphoneGatt != null) {
+                    // Follow-up check 4s later in case user taps "Allow" slightly after bond
+                    bleHandler.postDelayed({
+                        if (!BridgeStateRepository.current.isAncsReady && iphoneGatt != null) {
                             Log.i(TAG, "Re-discovering services after bond for ANCS readiness")
                             iphoneGatt?.discoverServices()
                         }
                     }, 4000L)
                 } else {
-                    connectGattClient(target)
+                    connectGattClientInternal(target, autoConnect = false)
                 }
-            } else if (state == BluetoothDevice.BOND_NONE) {
+            }
+            BluetoothDevice.BOND_NONE -> {
                 Log.w(TAG, "Bond removed or failed with ${target.address}")
-                refreshBondedDevices()
-                BridgeStateRepository.update {
+                refreshBondedDevicesInternal()
+                BridgeStateRepository.update(immediate = true) {
                     it.copy(
+                        bondStateLabel = "Chưa ghép đôi",
                         isAncsReady = false,
                         isAmsReady = false,
-                        statusNote = "Chưa ghép đôi ANCS — Mở Bluetooth iPhone > chọn đồng hồ để ghép đôi"
+                        statusNote = "Chưa ghép đôi — Kết nối qua app Watch6 Bridge trên iPhone"
                     )
                 }
             }
@@ -134,37 +176,41 @@ class IosBleBridgeEngine(
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                Log.i(TAG, "GATT Server connected by ${device.address}")
-                connectedDevice = device
-                refreshBondedDevices()
-                BridgeStateRepository.update {
-                    it.copy(
-                        connectionState = BridgeConnectionState.CONNECTING,
-                        connectedDeviceName = device.name ?: "iPhone",
-                        connectedDeviceAddress = device.address,
-                        statusNote = "iPhone đã kết nối, đang đọc ANCS/AMS..."
-                    )
-                }
-                // Connect back as GATT Client to subscribe to ANCS & AMS on iPhone
-                if (iphoneGatt == null) {
-                    mainHandler.post { connectGattClient(device) }
-                }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                Log.i(TAG, "GATT Server disconnected from ${device.address}")
-                if (connectedDevice?.address == device.address) {
-                    BridgeStateRepository.update {
-                        it.copy(isCompanionConnected = false)
+            bleHandler.post {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    Log.i(TAG, "GATT Server connected by ${device.address} (bond=${device.bondState})")
+                    connectedDevice = device
+                    refreshBondedDevicesInternal()
+                    BridgeStateRepository.update(immediate = true) {
+                        it.copy(
+                            connectionState = BridgeConnectionState.CONNECTING,
+                            connectedDeviceName = device.name ?: "iPhone",
+                            connectedDeviceAddress = device.address,
+                            bondStateLabel = bondLabel(device.bondState),
+                            statusNote = "iPhone đã kết nối, đang đọc ANCS/AMS..."
+                        )
+                    }
+                    if (iphoneGatt == null) {
+                        connectGattClientInternal(device, autoConnect = false)
+                    }
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    Log.i(TAG, "GATT Server disconnected from ${device.address}")
+                    if (connectedDevice?.address == device.address) {
+                        BridgeStateRepository.update(immediate = true) {
+                            it.copy(isCompanionConnected = false)
+                        }
                     }
                 }
             }
         }
 
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
-            Log.i(TAG, "GATT Server onServiceAdded ${service.uuid} status=$status")
-            if (status == BluetoothGatt.GATT_SUCCESS && service.uuid == BleUuids.BRIDGE_SERVICE && !isHogpRegistered) {
-                isHogpRegistered = true
-                addHogpGattService()
+            bleHandler.post {
+                Log.i(TAG, "GATT Server onServiceAdded ${service.uuid} status=$status")
+                if (status == BluetoothGatt.GATT_SUCCESS && service.uuid == BleUuids.BRIDGE_SERVICE && !isHogpRegistered) {
+                    isHogpRegistered = true
+                    addHogpGattService()
+                }
             }
         }
 
@@ -177,24 +223,25 @@ class IosBleBridgeEngine(
             offset: Int,
             value: ByteArray
         ) {
-            if (descriptor.characteristic.uuid == BleUuids.CHAR_HEALTH_TX ||
-                descriptor.characteristic.uuid == BleUuids.CHAR_CMD_TX
-            ) {
-                BridgeStateRepository.update { it.copy(isCompanionConnected = true) }
-                if (descriptor.characteristic.uuid == BleUuids.CHAR_HEALTH_TX &&
-                    value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                ) {
-                    mainHandler.postDelayed({
-                        val s = BridgeStateRepository.state.value
-                        sendHealthMetrics(s.heartRateBpm, s.stepCount)
-                    }, 150L)
+            bleHandler.post {
+                val charUuid = descriptor.characteristic.uuid
+                if (charUuid == BleUuids.CHAR_HEALTH_TX || charUuid == BleUuids.CHAR_CMD_TX) {
+                    BridgeStateRepository.update { it.copy(isCompanionConnected = true) }
+                    if (charUuid == BleUuids.CHAR_HEALTH_TX &&
+                        value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    ) {
+                        bleHandler.postDelayed({
+                            val s = BridgeStateRepository.current
+                            sendHealthMetricsInternal(s.heartRateBpm, s.stepCount)
+                        }, 150L)
+                    }
+                } else if (charUuid == BleUuids.HID_REPORT_CHAR) {
+                    val enabled = value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    BridgeStateRepository.update { it.copy(isHidReady = enabled) }
                 }
-            } else if (descriptor.characteristic.uuid == BleUuids.HID_REPORT_CHAR) {
-                val enabled = value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                BridgeStateRepository.update { it.copy(isHidReady = enabled || it.isHidReady) }
-            }
-            if (responseNeeded) {
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                }
             }
         }
 
@@ -204,12 +251,14 @@ class IosBleBridgeEngine(
             offset: Int,
             descriptor: BluetoothGattDescriptor
         ) {
-            val payload = when (descriptor.uuid) {
-                BleUuids.HID_REPORT_REF_DESC -> byteArrayOf(0x01, 0x01) // Report ID 1, Input
-                else -> byteArrayOf(0x01, 0x00)
+            bleHandler.post {
+                val payload = when (descriptor.uuid) {
+                    BleUuids.HID_REPORT_REF_DESC -> byteArrayOf(0x01, 0x01)
+                    else -> byteArrayOf(0x01, 0x00)
+                }
+                val slice = if (offset < payload.size) payload.copyOfRange(offset, payload.size) else ByteArray(0)
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
             }
-            val slice = if (offset < payload.size) payload.copyOfRange(offset, payload.size) else ByteArray(0)
-            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
         }
 
         override fun onCharacteristicReadRequest(
@@ -218,22 +267,24 @@ class IosBleBridgeEngine(
             offset: Int,
             characteristic: BluetoothGattCharacteristic
         ) {
-            val state = BridgeStateRepository.state.value
-            val payload = when (characteristic.uuid) {
-                BleUuids.CHAR_HEALTH_TX -> ByteBuffer.allocate(8)
-                    .order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(state.heartRateBpm)
-                    .putInt(state.stepCount)
-                    .array()
-                BleUuids.CHAR_CMD_TX -> "READY".toByteArray(Charsets.UTF_8)
-                BleUuids.HID_INFO_CHAR -> byteArrayOf(0x11, 0x01, 0x00, 0x02) // HID 1.11, Country 0, RemoteWake
-                BleUuids.HID_PROTOCOL_MODE_CHAR -> byteArrayOf(0x01) // Report Protocol
-                BleUuids.HID_REPORT_MAP_CHAR -> hogpReportMap
-                BleUuids.HID_REPORT_CHAR -> byteArrayOf(0x00)
-                else -> ByteArray(0)
+            bleHandler.post {
+                val state = BridgeStateRepository.current
+                val payload = when (characteristic.uuid) {
+                    BleUuids.CHAR_HEALTH_TX -> ByteBuffer.allocate(8)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(state.heartRateBpm)
+                        .putInt(state.stepCount)
+                        .array()
+                    BleUuids.CHAR_CMD_TX -> "READY".toByteArray(Charsets.UTF_8)
+                    BleUuids.HID_INFO_CHAR -> byteArrayOf(0x11, 0x01, 0x00, 0x02)
+                    BleUuids.HID_PROTOCOL_MODE_CHAR -> byteArrayOf(0x01)
+                    BleUuids.HID_REPORT_MAP_CHAR -> hogpReportMap
+                    BleUuids.HID_REPORT_CHAR -> byteArrayOf(0x00)
+                    else -> ByteArray(0)
+                }
+                val slice = if (offset < payload.size) payload.copyOfRange(offset, payload.size) else ByteArray(0)
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
             }
-            val slice = if (offset < payload.size) payload.copyOfRange(offset, payload.size) else ByteArray(0)
-            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
         }
 
         override fun onCharacteristicWriteRequest(
@@ -245,157 +296,176 @@ class IosBleBridgeEngine(
             offset: Int,
             value: ByteArray
         ) {
-            if (characteristic.uuid == BleUuids.CHAR_SYNC_RX) {
-                handleCompanionSyncPayload(value)
-                BridgeStateRepository.update { it.copy(isCompanionConnected = true) }
-            }
-            if (responseNeeded) {
-                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            bleHandler.post {
+                if (characteristic.uuid == BleUuids.CHAR_SYNC_RX) {
+                    handleCompanionSyncPayload(value)
+                    BridgeStateRepository.update { it.copy(isCompanionConnected = true) }
+                }
+                if (responseNeeded) {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+                }
             }
         }
     }
 
     private val gattClientCallback: BluetoothGattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                Log.i(TAG, "GATT Client connected to ${gatt.device.address}")
-                connectedDevice = gatt.device
-                BridgeStateRepository.update {
-                    it.copy(
-                        connectionState = BridgeConnectionState.CONNECTED,
-                        connectedDeviceName = gatt.device.name ?: "iPhone",
-                        connectedDeviceAddress = gatt.device.address,
-                        statusNote = "Đã kết nối! Đang kích hoạt ANCS & Nhạc..."
-                    )
-                }
-                // Always discover ANCS/AMS immediately; let iOS initiate clean LE pairing on encrypted access
-                clearGattQueue()
-                enqueueGatt {
-                    if (!gatt.requestMtu(512)) {
-                        nextGattOp()
-                        gatt.discoverServices()
+            bleHandler.post {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    Log.i(TAG, "GATT Client connected to ${gatt.device.address} (bond=${gatt.device.bondState})")
+                    connectedDevice = gatt.device
+                    BridgeStateRepository.update(immediate = true) {
+                        it.copy(
+                            connectionState = BridgeConnectionState.CONNECTED,
+                            connectedDeviceName = gatt.device.name ?: "iPhone",
+                            connectedDeviceAddress = gatt.device.address,
+                            bondStateLabel = bondLabel(gatt.device.bondState),
+                            ancsLastError = "",
+                            statusNote = "Đã kết nối! Đang kích hoạt ANCS & Nhạc..."
+                        )
                     }
-                }
-                hidController.connectHost(gatt.device)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                Log.w(TAG, "GATT Client disconnected (status=$status)")
-                clearGattQueue()
-                ancsAssembler.reset()
-                eventMetaByUid.clear()
-                val disconnectedDev = gatt.device
-                val wasBonded = disconnectedDev.bondState == BluetoothDevice.BOND_BONDED
-                gatt.close()
-                if (iphoneGatt === gatt) {
-                    iphoneGatt = null
-                }
-                BridgeStateRepository.update {
-                    it.copy(
-                        connectionState = BridgeConnectionState.ADVERTISING,
-                        isAncsReady = false,
-                        isAmsReady = false,
-                        activeIncomingCall = null,
-                        statusNote = "Mất kết nối — đang tự chờ iPhone..."
-                    )
-                }
-                if (wasBonded) {
-                    mainHandler.postDelayed({
-                        if (isStarted && iphoneGatt == null) {
-                            Log.i(TAG, "Starting passive auto-reconnect to bonded iPhone ${disconnectedDev.address}")
-                            connectGattClient(disconnectedDev, autoConnect = true)
+                    clearGattQueue()
+                    clearAncsPending()
+                    enqueueGatt {
+                        if (!gatt.requestMtu(512)) {
+                            nextGattOp()
+                            gatt.discoverServices()
                         }
-                    }, 1500L)
+                    }
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    Log.w(TAG, "GATT Client disconnected (status=$status)")
+                    clearGattQueue()
+                    clearAncsPending()
+                    val disconnectedDev = gatt.device
+                    val wasBonded = disconnectedDev.bondState == BluetoothDevice.BOND_BONDED
+                    try {
+                        gatt.close()
+                    } catch (_: Throwable) {
+                    }
+                    if (iphoneGatt === gatt) {
+                        iphoneGatt = null
+                    }
+                    BridgeStateRepository.update(immediate = true) {
+                        it.copy(
+                            connectionState = if (it.isAdvertising) BridgeConnectionState.ADVERTISING else BridgeConnectionState.IDLE,
+                            isAncsReady = false,
+                            isAmsReady = false,
+                            activeIncomingCall = null,
+                            statusNote = "Mất kết nối — đang tự chờ iPhone..."
+                        )
+                    }
+                    if (wasBonded) {
+                        bleHandler.postDelayed({
+                            if (isStarted && iphoneGatt == null) {
+                                Log.i(TAG, "Auto-reconnecting passive GATT client to ${disconnectedDev.address}")
+                                connectGattClientInternal(disconnectedDev, autoConnect = true)
+                            }
+                        }, 1500L)
+                    }
                 }
             }
         }
 
         override fun onServiceChanged(gatt: BluetoothGatt) {
-            Log.i(TAG, "GATT onServiceChanged from iPhone — re-discovering ANCS/AMS")
-            clearGattQueue()
-            enqueueGatt {
-                gatt.discoverServices()
-                nextGattOp()
+            bleHandler.post {
+                Log.i(TAG, "GATT onServiceChanged from iPhone — re-discovering ANCS/AMS")
+                subscribeServicesInternal(gatt, rediscover = true)
             }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            Log.i(TAG, "MTU negotiated: $mtu (status=$status)")
-            nextGattOp()
-            gatt.discoverServices()
+            bleHandler.post {
+                Log.i(TAG, "MTU negotiated: $mtu (status=$status)")
+                nextGattOp()
+                gatt.discoverServices()
+            }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.w(TAG, "Service discovery failed: $status")
-                return
-            }
-            Log.i(TAG, "Discovered ${gatt.services.size} GATT services on iPhone")
-
-            val ancs = gatt.getService(BleUuids.ANCS_SERVICE)
-            if (ancs != null) {
-                val dataSource = ancs.getCharacteristic(BleUuids.ANCS_DATA_SOURCE)
-                val notifSource = ancs.getCharacteristic(BleUuids.ANCS_NOTIFICATION_SOURCE)
-                // Apple ANCS spec: subscribe Data Source FIRST, then Notification Source
-                if (dataSource != null && notifSource != null) {
-                    enqueueGatt { enableNotify(gatt, dataSource) }
-                    enqueueGatt { enableNotify(gatt, notifSource) }
+            bleHandler.post {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    Log.w(TAG, "Service discovery failed: $status")
+                    BridgeStateRepository.update {
+                        it.copy(ancsLastError = "discoverServices lỗi $status")
+                    }
+                    return@post
                 }
-            } else {
-                Log.w(TAG, "ANCS service missing — user may need to enable 'Share System Notifications' on iPhone")
-                BridgeStateRepository.update {
-                    it.copy(statusNote = "Hãy bật 'Chia sẻ thông báo hệ thống' trong Bluetooth iPhone!")
-                }
-            }
-
-            val ams = gatt.getService(BleUuids.AMS_SERVICE)
-            if (ams != null) {
-                val entityUpdate = ams.getCharacteristic(BleUuids.AMS_ENTITY_UPDATE)
-                if (entityUpdate != null) {
-                    enqueueGatt { enableNotify(gatt, entityUpdate) }
-                    enqueueGatt { writeCharacteristicCompat(gatt, entityUpdate, AmsMediaController.buildPlayerSubscription()) }
-                    enqueueGatt { writeCharacteristicCompat(gatt, entityUpdate, AmsMediaController.buildTrackSubscription()) }
-                }
+                Log.i(TAG, "Discovered ${gatt.services.size} GATT services on iPhone")
+                subscribeAncsAndAms(gatt)
             }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            val charUuid = descriptor.characteristic.uuid
-            Log.i(TAG, "onDescriptorWrite $charUuid status=$status")
-            if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
-                status == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION ||
-                status == 137
-            ) {
-                BridgeStateRepository.update {
-                    it.copy(statusNote = "Chờ iPhone ghép đôi... Bấm 'Ghép đôi' trên iPhone & Đồng hồ")
-                }
-                mainHandler.postDelayed({
-                    if (gatt.device.bondState == BluetoothDevice.BOND_NONE) {
-                        createBondLeOnly(gatt.device)
+            bleHandler.post {
+                val charUuid = descriptor.characteristic.uuid
+                Log.i(TAG, "onDescriptorWrite $charUuid status=$status")
+                if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
+                    status == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION ||
+                    status == 137
+                ) {
+                    BridgeStateRepository.update(immediate = true) {
+                        it.copy(
+                            ancsLastError = "Cần ghép đôi Bluetooth (status=$status)",
+                            statusNote = "Chờ iPhone ghép đôi... Bấm 'Ghép đôi'"
+                        )
                     }
-                }, 2000L)
-            } else if (status == BluetoothGatt.GATT_SUCCESS) {
-                when (charUuid) {
-                    BleUuids.ANCS_NOTIFICATION_SOURCE -> {
-                        BridgeStateRepository.update {
-                            it.copy(isAncsReady = true, statusNote = "ANCS sẵn sàng nhận thông báo")
+                    bleHandler.postDelayed({
+                        if (gatt.device.bondState == BluetoothDevice.BOND_NONE) {
+                            createBondLeOnly(gatt.device)
+                        }
+                    }, 1800L)
+                } else if (status == BluetoothGatt.GATT_SUCCESS) {
+                    when (charUuid) {
+                        BleUuids.ANCS_NOTIFICATION_SOURCE -> {
+                            BridgeStateRepository.update(immediate = true) {
+                                it.copy(
+                                    isAncsReady = true,
+                                    ancsLastError = "",
+                                    statusNote = "ANCS sẵn sàng nhận thông báo"
+                                )
+                            }
+                        }
+                        BleUuids.AMS_ENTITY_UPDATE -> {
+                            BridgeStateRepository.update { it.copy(isAmsReady = true) }
                         }
                     }
-                    BleUuids.AMS_ENTITY_UPDATE -> {
-                        BridgeStateRepository.update { it.copy(isAmsReady = true) }
+                } else {
+                    BridgeStateRepository.update {
+                        it.copy(ancsLastError = "CCCD $charUuid lỗi $status")
                     }
                 }
+                nextGattOp()
             }
-            nextGattOp()
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            nextGattOp()
+            bleHandler.post {
+                if (characteristic.uuid == BleUuids.ANCS_CONTROL_POINT) {
+                    val uid = lastControlPointWriteUid
+                    lastControlPointWriteUid = null
+                    if (status != BluetoothGatt.GATT_SUCCESS) {
+                        Log.w(TAG, "ANCS Control Point write FAILED status=$status (0x${status.toString(16)}) uid=$uid")
+                        BridgeStateRepository.update(immediate = true) {
+                            it.copy(ancsLastError = "ANCS CP lỗi 0x${status.toString(16).uppercase()}")
+                        }
+                        if (uid != null && inFlightAncsEvent?.uid == uid) {
+                            bleHandler.removeCallbacks(ancsTimeoutRunnable)
+                            ancsAssembler.cancelPending(uid)
+                            inFlightAncsEvent = null
+                            pumpAncsFetchQueue()
+                        }
+                    }
+                }
+                nextGattOp()
+            }
         }
 
         @Deprecated("Deprecated in API 33, still invoked on some OEM builds")
         override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             @Suppress("DEPRECATION")
-            val value = characteristic.value ?: return
-            handleGattNotification(gatt, characteristic.uuid, value)
+            val copy = characteristic.value?.copyOf() ?: return
+            val uuid = characteristic.uuid
+            bleHandler.post { handleGattNotification(uuid, copy) }
         }
 
         override fun onCharacteristicChanged(
@@ -403,38 +473,202 @@ class IosBleBridgeEngine(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            handleGattNotification(gatt, characteristic.uuid, value)
+            val copy = value.copyOf()
+            val uuid = characteristic.uuid
+            bleHandler.post { handleGattNotification(uuid, copy) }
         }
     }
 
     fun start() {
-        if (isStarted) return
-        if (adapter == null || !adapter.isEnabled) {
-            BridgeStateRepository.update { it.copy(statusNote = "Bluetooth đang tắt") }
-            return
-        }
-        isStarted = true
-        if (!isBondReceiverRegistered) {
-            val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(bondStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                context.registerReceiver(bondStateReceiver, filter)
+        bleHandler.post {
+            if (isStarted) return@post
+            if (adapter == null || !adapter.isEnabled) {
+                BridgeStateRepository.update(immediate = true) {
+                    it.copy(statusNote = "Bluetooth đang tắt", isAdvertising = false)
+                }
+                return@post
             }
-            isBondReceiverRegistered = true
+            isStarted = true
+            if (!isBondReceiverRegistered) {
+                val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.registerReceiver(bondStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    context.registerReceiver(bondStateReceiver, filter)
+                }
+                isBondReceiverRegistered = true
+            }
+            refreshBondedDevicesInternal()
+            setupGattServer()
+            startUnifiedAdvertising()
         }
-        refreshBondedDevices()
-        setupGattServer()
-        hidController.start()
-        startDualAdvertising()
     }
 
     fun restartAdvertising() {
-        stopAdvertising()
-        startDualAdvertising()
+        bleHandler.post {
+            stopAdvertisingInternal()
+            startUnifiedAdvertising()
+        }
+    }
+
+    fun resubscribeAncs() {
+        bleHandler.post {
+            val gatt = iphoneGatt
+            if (gatt == null) {
+                BridgeStateRepository.update(immediate = true) {
+                    it.copy(statusNote = "Chưa có kết nối GATT tới iPhone")
+                }
+                return@post
+            }
+            Log.i(TAG, "Manual ANCS/AMS re-subscribe triggered")
+            BridgeStateRepository.update(immediate = true) {
+                it.copy(ancsLastError = "", statusNote = "Đang kích hoạt lại ANCS/AMS...")
+            }
+            subscribeServicesInternal(gatt, rediscover = true)
+        }
     }
 
     fun refreshBondedDevices() {
+        bleHandler.post { refreshBondedDevicesInternal() }
+    }
+
+    fun connectToBondedDevice(address: String) {
+        bleHandler.post {
+            val device = try {
+                adapter?.getRemoteDevice(address)
+            } catch (_: Throwable) {
+                null
+            } ?: return@post
+
+            BridgeStateRepository.update(immediate = true) {
+                it.copy(
+                    connectionState = BridgeConnectionState.CONNECTING,
+                    connectedDeviceName = device.name ?: "iPhone",
+                    connectedDeviceAddress = address,
+                    bondStateLabel = bondLabel(device.bondState),
+                    statusNote = "Đang kết nối tới ${device.name ?: address}..."
+                )
+            }
+            connectGattClientInternal(device, autoConnect = false)
+        }
+    }
+
+    fun performAncsAction(uid: Int, positive: Boolean) {
+        bleHandler.post {
+            val gatt = iphoneGatt ?: return@post
+            val cp = gatt.getService(BleUuids.ANCS_SERVICE)
+                ?.getCharacteristic(BleUuids.ANCS_CONTROL_POINT) ?: return@post
+            val cmd = ancsAssembler.buildPerformActionCommand(uid, positive)
+            enqueueGatt { writeCharacteristicCompat(gatt, cp, cmd) }
+        }
+    }
+
+    fun sendAmsCommand(cmdId: Byte) {
+        bleHandler.post {
+            val gatt = iphoneGatt ?: return@post
+            val rc = gatt.getService(BleUuids.AMS_SERVICE)
+                ?.getCharacteristic(BleUuids.AMS_REMOTE_COMMAND) ?: return@post
+            enqueueGatt { writeCharacteristicCompat(gatt, rc, byteArrayOf(cmdId)) }
+        }
+    }
+
+    fun triggerCameraShutter() {
+        bleHandler.post {
+            triggerHogpGattShutter()
+            sendPhoneCommandInternal("SHUTTER")
+        }
+    }
+
+    fun sendHealthMetrics(heartRateBpm: Int, steps: Int) {
+        bleHandler.post { sendHealthMetricsInternal(heartRateBpm, steps) }
+    }
+
+    fun sendPhoneCommand(command: String) {
+        bleHandler.post { sendPhoneCommandInternal(command) }
+    }
+
+    fun stop() {
+        bleHandler.post {
+            isStarted = false
+            if (isBondReceiverRegistered) {
+                try {
+                    context.unregisterReceiver(bondStateReceiver)
+                } catch (_: Throwable) {
+                }
+                isBondReceiverRegistered = false
+            }
+            stopAdvertisingInternal()
+            clearGattQueue()
+            clearAncsPending()
+            isHogpRegistered = false
+            hogpInputReportChar = null
+            try {
+                iphoneGatt?.close()
+                gattServer?.close()
+            } catch (_: Throwable) {
+            }
+            iphoneGatt = null
+            gattServer = null
+            connectedDevice = null
+            BridgeStateRepository.update(immediate = true) {
+                it.copy(
+                    connectionState = BridgeConnectionState.IDLE,
+                    isAdvertising = false,
+                    isAncsReady = false,
+                    isAmsReady = false,
+                    isCompanionConnected = false,
+                    isHidReady = false
+                )
+            }
+        }
+    }
+
+    private fun subscribeServicesInternal(gatt: BluetoothGatt, rediscover: Boolean) {
+        clearGattQueue()
+        clearAncsPending()
+        if (rediscover) {
+            enqueueGatt {
+                val started = gatt.discoverServices()
+                if (!started) nextGattOp()
+            }
+        } else {
+            subscribeAncsAndAms(gatt)
+        }
+    }
+
+    private fun subscribeAncsAndAms(gatt: BluetoothGatt) {
+        val ancs = gatt.getService(BleUuids.ANCS_SERVICE)
+        if (ancs != null) {
+            val dataSource = ancs.getCharacteristic(BleUuids.ANCS_DATA_SOURCE)
+            val notifSource = ancs.getCharacteristic(BleUuids.ANCS_NOTIFICATION_SOURCE)
+            // Apple ANCS spec: subscribe Data Source FIRST, then Notification Source
+            if (dataSource != null && notifSource != null) {
+                enqueueGatt { enableNotify(gatt, dataSource) }
+                enqueueGatt { enableNotify(gatt, notifSource) }
+            }
+        } else {
+            Log.w(TAG, "ANCS service missing — iOS 'Share System Notifications' not exposed")
+            BridgeStateRepository.update(immediate = true) {
+                it.copy(
+                    isAncsReady = false,
+                    ancsLastError = "Không thấy ANCS trên iPhone",
+                    statusNote = "Quên đồng hồ trên iPhone rồi ghép lại qua app Watch6 Bridge!"
+                )
+            }
+        }
+
+        val ams = gatt.getService(BleUuids.AMS_SERVICE)
+        if (ams != null) {
+            val entityUpdate = ams.getCharacteristic(BleUuids.AMS_ENTITY_UPDATE)
+            if (entityUpdate != null) {
+                enqueueGatt { enableNotify(gatt, entityUpdate) }
+                enqueueGatt { writeCharacteristicCompat(gatt, entityUpdate, AmsMediaController.buildPlayerSubscription()) }
+                enqueueGatt { writeCharacteristicCompat(gatt, entityUpdate, AmsMediaController.buildTrackSubscription()) }
+            }
+        }
+    }
+
+    private fun refreshBondedDevicesInternal() {
         val list = try {
             adapter?.bondedDevices
                 ?.map { BondedDeviceItem(name = it.name ?: "Thiết bị Bluetooth", address = it.address) }
@@ -443,48 +677,24 @@ class IosBleBridgeEngine(
         } catch (_: Throwable) {
             emptyList()
         }
-        BridgeStateRepository.update { it.copy(bondedDevices = list) }
-    }
-
-    fun connectToBondedDevice(address: String) {
-        val device = try {
-            adapter?.getRemoteDevice(address)
+        val currentAddr = connectedDevice?.address
+        val activeBond = try {
+            if (currentAddr != null) adapter?.getRemoteDevice(currentAddr)?.bondState else null
         } catch (_: Throwable) {
             null
-        } ?: return
-
+        }
         BridgeStateRepository.update {
             it.copy(
-                connectionState = BridgeConnectionState.CONNECTING,
-                connectedDeviceName = device.name ?: "iPhone",
-                connectedDeviceAddress = address,
-                statusNote = "Đang kết nối tới ${device.name ?: address}..."
+                bondedDevices = list,
+                bondStateLabel = if (activeBond != null) bondLabel(activeBond) else it.bondStateLabel
             )
         }
-        connectGattClient(device)
     }
 
-    fun performAncsAction(uid: Int, positive: Boolean) {
-        val gatt = iphoneGatt ?: return
-        val cp = gatt.getService(BleUuids.ANCS_SERVICE)
-            ?.getCharacteristic(BleUuids.ANCS_CONTROL_POINT) ?: return
-        val cmd = ancsAssembler.buildPerformActionCommand(uid, positive)
-        enqueueGatt { writeCharacteristicCompat(gatt, cp, cmd) }
-    }
-
-    fun sendAmsCommand(cmdId: Byte) {
-        val gatt = iphoneGatt ?: return
-        val rc = gatt.getService(BleUuids.AMS_SERVICE)
-            ?.getCharacteristic(BleUuids.AMS_REMOTE_COMMAND) ?: return
-        enqueueGatt { writeCharacteristicCompat(gatt, rc, byteArrayOf(cmdId)) }
-    }
-
-    fun triggerCameraShutter(): Boolean {
-        val hidSent = hidController.triggerCameraShutter()
-        val hogpSent = if (hidSent) true else triggerHogpGattShutter()
-        // Also notify Companion app for diagnostics/status visibility
-        sendPhoneCommand("SHUTTER")
-        return hogpSent
+    private fun bondLabel(bondState: Int): String = when (bondState) {
+        BluetoothDevice.BOND_BONDED -> "Đã ghép đôi"
+        BluetoothDevice.BOND_BONDING -> "Đang ghép đôi..."
+        else -> "Chưa ghép đôi"
     }
 
     private fun createBondLeOnly(device: BluetoothDevice) {
@@ -505,7 +715,7 @@ class IosBleBridgeEngine(
         val reportChar = hogpInputReportChar ?: return false
         return try {
             notifyGattServerChar(device, reportChar, byteArrayOf(0x01))
-            mainHandler.postDelayed({
+            bleHandler.postDelayed({
                 notifyGattServerChar(device, reportChar, byteArrayOf(0x00))
             }, 80L)
             true
@@ -515,7 +725,7 @@ class IosBleBridgeEngine(
         }
     }
 
-    fun sendHealthMetrics(heartRateBpm: Int, steps: Int) {
+    private fun sendHealthMetricsInternal(heartRateBpm: Int, steps: Int) {
         val device = connectedDevice ?: return
         val ch = gattServer?.getService(BleUuids.BRIDGE_SERVICE)
             ?.getCharacteristic(BleUuids.CHAR_HEALTH_TX) ?: return
@@ -527,35 +737,11 @@ class IosBleBridgeEngine(
         notifyGattServerChar(device, ch, payload)
     }
 
-    fun sendPhoneCommand(command: String) {
+    private fun sendPhoneCommandInternal(command: String) {
         val device = connectedDevice ?: return
         val ch = gattServer?.getService(BleUuids.BRIDGE_SERVICE)
             ?.getCharacteristic(BleUuids.CHAR_CMD_TX) ?: return
         notifyGattServerChar(device, ch, command.toByteArray(Charsets.UTF_8))
-    }
-
-    fun stop() {
-        isStarted = false
-        if (isBondReceiverRegistered) {
-            try {
-                context.unregisterReceiver(bondStateReceiver)
-            } catch (_: Throwable) {
-            }
-            isBondReceiverRegistered = false
-        }
-        stopAdvertising()
-        clearGattQueue()
-        hidController.stop()
-        isHogpRegistered = false
-        hogpInputReportChar = null
-        try {
-            iphoneGatt?.close()
-            gattServer?.close()
-        } catch (_: Throwable) {
-        }
-        iphoneGatt = null
-        gattServer = null
-        connectedDevice = null
     }
 
     private fun setupGattServer() {
@@ -660,9 +846,16 @@ class IosBleBridgeEngine(
         }
     }
 
-    private fun startDualAdvertising() {
+    /**
+     * Single unified BLE advertising set (ONE RPA):
+     *   - AdvertiseData: Flags(3B) + HID 0x1812(4B) + ANCS Solicitation 128-bit(18B) = 25B <= 31B
+     *   - ScanResponse:  Custom Bridge Service 128-bit(18B) <= 31B
+     */
+    private fun startUnifiedAdvertising() {
         val adv = advertiser ?: run {
-            BridgeStateRepository.update { it.copy(statusNote = "Thiết bị không hỗ trợ BLE Advertising") }
+            BridgeStateRepository.update(immediate = true) {
+                it.copy(statusNote = "Thiết bị không hỗ trợ BLE Advertising", isAdvertising = false)
+            }
             return
         }
 
@@ -673,66 +866,87 @@ class IosBleBridgeEngine(
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
             .build()
 
-        // Primary packet: 16-bit HID (4B) + 128-bit ANCS Solicitation (18B) + Flags (3B) = 25B <= 31B!
-        val primaryData = AdvertiseData.Builder()
+        val advData = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .setIncludeTxPowerLevel(false)
             .addServiceUuid(ParcelUuid(BleUuids.HID_SERVICE))
             .addServiceSolicitationUuid(ParcelUuid(BleUuids.ANCS_SERVICE))
             .build()
 
-        val primaryScanResp = AdvertiseData.Builder()
-            .setIncludeDeviceName(true)
-            .build()
-
-        primaryAdvertiseCallback = object : AdvertiseCallback() {
-            override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
-                BridgeStateRepository.update {
-                    if (it.connectionState == BridgeConnectionState.IDLE) {
-                        it.copy(
-                            connectionState = BridgeConnectionState.ADVERTISING,
-                            statusNote = "Đang phát BLE — Mở Bluetooth trên iPhone để ghép đôi"
-                        )
-                    } else it
-                }
-            }
-
-            override fun onStartFailure(errorCode: Int) {
-                Log.w(TAG, "Primary advertise failed: $errorCode")
-                if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE) {
-                    // Fallback: empty scan response if Watch Bluetooth name > 29 bytes
-                    val fallbackCb = object : AdvertiseCallback() {}
-                    primaryAdvertiseCallback = fallbackCb
-                    adv.startAdvertising(settings, primaryData, AdvertiseData.Builder().build(), fallbackCb)
-                }
-            }
-        }
-        adv.startAdvertising(settings, primaryData, primaryScanResp, primaryAdvertiseCallback)
-
-        // Companion discovery packet: 128-bit Custom Bridge UUID (18B) + Flags (3B) = 21B <= 31B
-        val companionData = AdvertiseData.Builder()
+        val scanResp = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .setIncludeTxPowerLevel(false)
             .addServiceUuid(ParcelUuid(BleUuids.BRIDGE_SERVICE))
             .build()
 
-        companionAdvertiseCallback = object : AdvertiseCallback() {
+        primaryAdvertiseCallback = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+                Log.i(TAG, "Single-RPA unified BLE advertise started (ANCS+HID adv / Bridge scanResp)")
+                BridgeStateRepository.update(immediate = true) {
+                    it.copy(
+                        isAdvertising = true,
+                        connectionState = if (it.connectionState == BridgeConnectionState.IDLE) {
+                            BridgeConnectionState.ADVERTISING
+                        } else it.connectionState,
+                        statusNote = if (it.connectionState == BridgeConnectionState.CONNECTED) {
+                            it.statusNote
+                        } else {
+                            "Đang phát BLE (ANCS + Bridge) — Mở app iPhone để ghép đôi"
+                        }
+                    )
+                }
+            }
+
             override fun onStartFailure(errorCode: Int) {
-                Log.w(TAG, "Companion advertise failed: $errorCode")
+                Log.w(TAG, "Unified advertise failed: $errorCode")
+                if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE) {
+                    // Fallback: ANCS solicitation alone (21B) + Bridge scan response (18B)
+                    val fallbackData = AdvertiseData.Builder()
+                        .setIncludeDeviceName(false)
+                        .setIncludeTxPowerLevel(false)
+                        .addServiceSolicitationUuid(ParcelUuid(BleUuids.ANCS_SERVICE))
+                        .build()
+                    val fallbackCb = object : AdvertiseCallback() {
+                        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+                            Log.i(TAG, "Fallback ANCS-only BLE advertise started")
+                            BridgeStateRepository.update(immediate = true) {
+                                it.copy(
+                                    isAdvertising = true,
+                                    connectionState = BridgeConnectionState.ADVERTISING,
+                                    statusNote = "Đang phát BLE (ANCS) — Mở app iPhone để kết nối"
+                                )
+                            }
+                        }
+
+                        override fun onStartFailure(code: Int) {
+                            Log.e(TAG, "Fallback advertise failed: $code")
+                            BridgeStateRepository.update(immediate = true) {
+                                it.copy(isAdvertising = false, ancsLastError = "BLE Adv lỗi $code")
+                            }
+                        }
+                    }
+                    primaryAdvertiseCallback = fallbackCb
+                    adv.startAdvertising(settings, fallbackData, scanResp, fallbackCb)
+                } else {
+                    BridgeStateRepository.update(immediate = true) {
+                        it.copy(isAdvertising = false, ancsLastError = "BLE Adv lỗi $errorCode")
+                    }
+                }
             }
         }
-        adv.startAdvertising(settings, companionData, companionAdvertiseCallback)
+        adv.startAdvertising(settings, advData, scanResp, primaryAdvertiseCallback)
     }
 
-    private fun stopAdvertising() {
+    private fun stopAdvertisingInternal() {
         try {
             primaryAdvertiseCallback?.let { advertiser?.stopAdvertising(it) }
-            companionAdvertiseCallback?.let { advertiser?.stopAdvertising(it) }
         } catch (_: Throwable) {
         }
+        primaryAdvertiseCallback = null
+        BridgeStateRepository.update { it.copy(isAdvertising = false) }
     }
 
-    private fun connectGattClient(device: BluetoothDevice, autoConnect: Boolean = false) {
+    private fun connectGattClientInternal(device: BluetoothDevice, autoConnect: Boolean) {
         try {
             iphoneGatt?.close()
         } catch (_: Throwable) {
@@ -740,30 +954,46 @@ class IosBleBridgeEngine(
         iphoneGatt = device.connectGatt(context, autoConnect, gattClientCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
-    private fun handleGattNotification(gatt: BluetoothGatt, uuid: java.util.UUID, value: ByteArray) {
+    private fun handleGattNotification(uuid: UUID, value: ByteArray) {
         when (uuid) {
             BleUuids.ANCS_NOTIFICATION_SOURCE -> {
                 val event = ancsAssembler.parseNotificationSource(value) ?: return
+                Log.i(TAG, "ANCS Event id=${event.eventId} flags=0x${event.eventFlags.toString(16)} cat=${event.categoryId} uid=${event.uid}")
                 if (event.isRemoved) {
-                    eventMetaByUid.remove(event.uid)
+                    ancsFetchQueue.removeAll { it.uid == event.uid }
+                    if (inFlightAncsEvent?.uid == event.uid) {
+                        bleHandler.removeCallbacks(ancsTimeoutRunnable)
+                        ancsAssembler.cancelPending(event.uid)
+                        inFlightAncsEvent = null
+                        pumpAncsFetchQueue()
+                    }
                     BridgeStateRepository.removeNotification(event.uid)
                     listener.onIosNotificationRemoved(event.uid)
                 } else {
-                    eventMetaByUid[event.uid] = event
-                    val cp = gatt.getService(BleUuids.ANCS_SERVICE)
-                        ?.getCharacteristic(BleUuids.ANCS_CONTROL_POINT) ?: return
-                    val cmd = ancsAssembler.buildGetAttributesCommand(
-                        uid = event.uid,
-                        includePositiveLabel = event.hasPositiveAction,
-                        includeNegativeLabel = event.hasNegativeAction
-                    )
-                    enqueueGatt { writeCharacteristicCompat(gatt, cp, cmd) }
+                    BridgeStateRepository.update {
+                        it.copy(ancsRawEventsCount = it.ancsRawEventsCount + 1)
+                    }
+                    // Deduplicate queued events for same UID (keep freshest flags)
+                    ancsFetchQueue.removeAll { it.uid == event.uid }
+                    if (event.categoryId == AncsNotificationEvent.CATEGORY_INCOMING_CALL) {
+                        ancsFetchQueue.addFirst(event)
+                    } else {
+                        ancsFetchQueue.addLast(event)
+                    }
+                    pumpAncsFetchQueue()
                 }
             }
 
             BleUuids.ANCS_DATA_SOURCE -> {
                 val parsed = ancsAssembler.onDataSourceChunk(value) ?: return
-                val meta = eventMetaByUid.remove(parsed.uid)
+                val meta = if (inFlightAncsEvent?.uid == parsed.uid) {
+                    bleHandler.removeCallbacks(ancsTimeoutRunnable)
+                    val m = inFlightAncsEvent
+                    inFlightAncsEvent = null
+                    m
+                } else {
+                    null
+                }
                 val appName = IosAppMapper.resolveAppName(parsed.appId)
                 val notification = IosNotification(
                     uid = parsed.uid,
@@ -783,8 +1013,16 @@ class IosBleBridgeEngine(
                         if (meta?.categoryId == AncsNotificationEvent.CATEGORY_INCOMING_CALL) "Từ chối" else "Xóa"
                     }
                 )
+                Log.i(TAG, "ANCS Delivered uid=${notification.uid} app=${notification.appName} pre=${meta?.isPreExisting}")
+                BridgeStateRepository.update {
+                    it.copy(
+                        ancsDeliveredCount = it.ancsDeliveredCount + 1,
+                        ancsLastError = ""
+                    )
+                }
                 BridgeStateRepository.addNotification(notification)
                 listener.onIosNotificationPosted(notification, meta?.isPreExisting ?: false)
+                pumpAncsFetchQueue()
             }
 
             BleUuids.AMS_ENTITY_UPDATE -> {
@@ -795,14 +1033,42 @@ class IosBleBridgeEngine(
         }
     }
 
+    private fun pumpAncsFetchQueue() {
+        if (inFlightAncsEvent != null) return
+        val gatt = iphoneGatt ?: return
+        val cp = gatt.getService(BleUuids.ANCS_SERVICE)
+            ?.getCharacteristic(BleUuids.ANCS_CONTROL_POINT) ?: return
+        val next = ancsFetchQueue.pollFirst() ?: return
+
+        inFlightAncsEvent = next
+        val cmd = ancsAssembler.buildGetAttributesCommand(
+            uid = next.uid,
+            includePositiveLabel = next.hasPositiveAction,
+            includeNegativeLabel = next.hasNegativeAction
+        )
+        bleHandler.removeCallbacks(ancsTimeoutRunnable)
+        bleHandler.postDelayed(ancsTimeoutRunnable, ANCS_FETCH_TIMEOUT_MS)
+        enqueueGatt {
+            lastControlPointWriteUid = next.uid
+            writeCharacteristicCompat(gatt, cp, cmd)
+        }
+    }
+
+    private fun clearAncsPending() {
+        bleHandler.removeCallbacks(ancsTimeoutRunnable)
+        ancsFetchQueue.clear()
+        inFlightAncsEvent = null
+        lastControlPointWriteUid = null
+        ancsAssembler.reset()
+    }
+
     private fun handleCompanionSyncPayload(value: ByteArray) {
         try {
             val json = JSONObject(String(value, Charsets.UTF_8))
-            val action = json.optString("action", "")
-            when (action) {
+            when (json.optString("action", "")) {
                 "REQ_HEALTH" -> {
-                    val s = BridgeStateRepository.state.value
-                    sendHealthMetrics(s.heartRateBpm, s.stepCount)
+                    val s = BridgeStateRepository.current
+                    sendHealthMetricsInternal(s.heartRateBpm, s.stepCount)
                     return
                 }
                 "TEST_ALERT" -> {
@@ -877,7 +1143,19 @@ class IosBleBridgeEngine(
             @Suppress("DEPRECATION")
             gatt.writeCharacteristic(ch)
         }
-        if (!ok) nextGattOp()
+        if (!ok) {
+            if (ch.uuid == BleUuids.ANCS_CONTROL_POINT) {
+                val failedUid = lastControlPointWriteUid
+                lastControlPointWriteUid = null
+                if (failedUid != null && inFlightAncsEvent?.uid == failedUid) {
+                    bleHandler.removeCallbacks(ancsTimeoutRunnable)
+                    ancsAssembler.cancelPending(failedUid)
+                    inFlightAncsEvent = null
+                    pumpAncsFetchQueue()
+                }
+            }
+            nextGattOp()
+        }
     }
 
     private fun notifyGattServerChar(
@@ -900,18 +1178,20 @@ class IosBleBridgeEngine(
     }
 
     private fun enqueueGatt(op: () -> Unit) {
-        gattQueue.add(op)
+        gattQueue.addLast(op)
         if (!isGattBusy) nextGattOp()
     }
 
     private fun nextGattOp() {
-        val op = gattQueue.poll()
+        bleHandler.removeCallbacks(gattOpTimeoutRunnable)
+        val op = gattQueue.pollFirst()
         if (op == null) {
             isGattBusy = false
             return
         }
         isGattBusy = true
-        mainHandler.post {
+        bleHandler.postDelayed(gattOpTimeoutRunnable, GATT_OP_TIMEOUT_MS)
+        bleHandler.post {
             try {
                 op()
             } catch (t: Throwable) {
@@ -922,11 +1202,14 @@ class IosBleBridgeEngine(
     }
 
     private fun clearGattQueue() {
+        bleHandler.removeCallbacks(gattOpTimeoutRunnable)
         gattQueue.clear()
         isGattBusy = false
     }
 
     companion object {
         private const val TAG = "IosBleBridgeEngine"
+        private const val ANCS_FETCH_TIMEOUT_MS = 1800L
+        private const val GATT_OP_TIMEOUT_MS = 3500L
     }
 }

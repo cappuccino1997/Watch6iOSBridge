@@ -90,6 +90,66 @@ class AncsPacketAssemblerTest {
         assertEquals(0x01.toByte(), decline[5])
     }
 
+    @Test
+    fun buildGetAttributesCommand_omitsMaxLengthForPositiveAndNegativeLabels() {
+        val assembler = AncsPacketAssembler()
+        val cmd = assembler.buildGetAttributesCommand(
+            uid = 0x01020304,
+            includePositiveLabel = true,
+            includeNegativeLabel = true
+        )
+
+        // Expected exact Apple ANCS spec bytes:
+        // [0]    = 0x00 (CMD_GET_NOTIFICATION_ATTRIBUTES)
+        // [1..4] = 0x04, 0x03, 0x02, 0x01 (UID little-endian)
+        // [5]    = 0x00 (ATTR_APP_ID, NO length bytes)
+        // [6..8] = 0x01, 0x60, 0x00 (ATTR_TITLE, maxLen=96 LE)
+        // [9..11]= 0x02, 0x40, 0x00 (ATTR_SUBTITLE, maxLen=64 LE)
+        // [12..14]=0x03, 0x00, 0x02 (ATTR_MESSAGE, maxLen=512 LE)
+        // [15]   = 0x05 (ATTR_DATE, NO length bytes)
+        // [16]   = 0x06 (ATTR_POSITIVE_LABEL, NO length bytes!)
+        // [17]   = 0x07 (ATTR_NEGATIVE_LABEL, NO length bytes!)
+        val expected = byteArrayOf(
+            0x00,
+            0x04, 0x03, 0x02, 0x01,
+            0x00,
+            0x01, 0x60, 0x00,
+            0x02, 0x40, 0x00,
+            0x03, 0x00, 0x02,
+            0x05,
+            0x06,
+            0x07
+        )
+        assertArrayEquals(expected, cmd)
+    }
+
+    @Test
+    fun onDataSourceChunk_recoversWhenPreviousUidStalled() {
+        val assembler = AncsPacketAssembler()
+        assembler.buildGetAttributesCommand(uid = 10, includePositiveLabel = false, includeNegativeLabel = false)
+        assembler.buildGetAttributesCommand(uid = 20, includePositiveLabel = false, includeNegativeLabel = false)
+
+        // Send only a partial/truncated chunk for UID 10
+        val partial10 = byteArrayOf(0x00, 10, 0, 0, 0, 0x00, 0x05, 0x00, 'c'.code.toByte())
+        assertNull(assembler.onDataSourceChunk(partial10))
+
+        // Now a complete response arrives for UID 20; assembler must drop stalled UID 10 and deliver UID 20
+        val full20 = buildAncsResponse(
+            uid = 20,
+            attrs = listOf(
+                AncsPacketAssembler.ATTR_APP_ID to "com.apple.MobileSMS",
+                AncsPacketAssembler.ATTR_TITLE to "Test",
+                AncsPacketAssembler.ATTR_SUBTITLE to "",
+                AncsPacketAssembler.ATTR_MESSAGE to "Alo",
+                AncsPacketAssembler.ATTR_DATE to "20261219T080500"
+            )
+        )
+        val parsed = assembler.onDataSourceChunk(full20)
+        assertNotNull(parsed)
+        assertEquals(20, parsed!!.uid)
+        assertEquals("Alo", parsed.message)
+    }
+
     private fun buildAncsResponse(uid: Int, attrs: List<Pair<Int, String>>): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(AncsPacketAssembler.CMD_GET_NOTIFICATION_ATTRIBUTES)

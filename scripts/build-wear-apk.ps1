@@ -15,14 +15,14 @@ if (Test-Path $sdkPath) {
     $env:ANDROID_HOME = $sdkPath
 }
 
-Write-Host "Dang chay Unit Test va bien dich APK Wear OS..." -ForegroundColor Cyan
+Write-Host "Dang chay Unit Test va bien dich APK Release (R8 Shrink, Zero-Compose)..." -ForegroundColor Cyan
 Push-Location $wearDir
 try {
     $localGradle = Join-Path $env:TEMP "gradle-8.9-extract\gradle-8.9\bin\gradle.bat"
     if (Test-Path $localGradle) {
-        & $localGradle testDebugUnitTest assembleDebug --no-daemon
+        & $localGradle testReleaseUnitTest assembleRelease --no-daemon
     } else {
-        & ".\gradlew.bat" testDebugUnitTest assembleDebug --no-daemon
+        & ".\gradlew.bat" testReleaseUnitTest assembleRelease --no-daemon
     }
     if ($LASTEXITCODE -ne 0) {
         throw "Bien dich Gradle that bai voi ma loi $LASTEXITCODE"
@@ -31,7 +31,7 @@ try {
     Pop-Location
 }
 
-$apkSource = Join-Path $wearDir "app\build\outputs\apk\debug\app-debug.apk"
+$apkSource = Join-Path $wearDir "app\build\outputs\apk\release\app-release.apk"
 if (-not (Test-Path $apkSource)) {
     throw "Khong tim thay file APK tai $apkSource"
 }
@@ -40,5 +40,7 @@ New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 $apkDest = Join-Path $distDir "Watch6iOSBridge-wear.apk"
 Copy-Item -Path $apkSource -Destination $apkDest -Force
 
-$sizeMb = [math]::Round((Get-Item $apkDest).Length / 1MB, 2)
-Write-Host "THANH CONG! Da xuat file APK ($sizeMb MB): $apkDest" -ForegroundColor Green
+$bytes = (Get-Item $apkDest).Length
+$sizeKb = [math]::Round($bytes / 1KB, 1)
+$sizeMb = [math]::Round($bytes / 1MB, 3)
+Write-Host "THANH CONG! Da xuat file APK Release ($sizeKb KB / $sizeMb MB): $apkDest" -ForegroundColor Green

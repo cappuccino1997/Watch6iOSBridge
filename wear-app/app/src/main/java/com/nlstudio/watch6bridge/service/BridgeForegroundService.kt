@@ -2,6 +2,7 @@ package com.nlstudio.watch6bridge.service
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -12,13 +13,14 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import com.nlstudio.watch6bridge.MainActivity
 import com.nlstudio.watch6bridge.R
 import com.nlstudio.watch6bridge.ble.AncsNotificationEvent
@@ -32,8 +34,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
             val hasBt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED
+                context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
+                    context.checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED
             } else {
                 true
             }
@@ -55,8 +57,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
             putExtra(EXTRA_UID, uid)
             putExtra(EXTRA_POSITIVE, positive)
         }
-        ContextCompat.startForegroundService(context, serviceIntent)
-        NotificationManagerCompat.from(context).cancel(uid)
+        context.startForegroundService(serviceIntent)
+        context.getSystemService(NotificationManager::class.java)?.cancel(uid)
         BridgeStateRepository.removeNotification(uid)
     }
 
@@ -68,23 +70,36 @@ class NotificationActionReceiver : BroadcastReceiver() {
     }
 }
 
+/**
+ * Zero-AndroidX Foreground Service using pure Android Framework APIs.
+ * Runs BLE and sensor tracking on a dedicated background HandlerThread and immediately wakes
+ * the Galaxy Watch 6 screen & vibrates whenever a live iPhone notification or call arrives.
+ */
 class BridgeForegroundService : Service(), BridgeEventListener {
 
+    private lateinit var bgThread: HandlerThread
+    private lateinit var bgHandler: Handler
     private lateinit var bleEngine: IosBleBridgeEngine
     private lateinit var healthTracker: WatchHealthTracker
+    private lateinit var notifManager: NotificationManager
 
     override fun onCreate() {
         super.onCreate()
+        notifManager = getSystemService(NotificationManager::class.java)
         createChannels()
-        bleEngine = IosBleBridgeEngine(this, this)
-        healthTracker = WatchHealthTracker(this) { hr, steps ->
+
+        bgThread = HandlerThread("Watch6Ble", Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
+        bgHandler = Handler(bgThread.looper)
+
+        bleEngine = IosBleBridgeEngine(this, bgHandler, this)
+        healthTracker = WatchHealthTracker(this, bgHandler) { hr, steps ->
             bleEngine.sendHealthMetrics(hr, steps)
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!hasBluetoothPermissions()) {
-            BridgeStateRepository.update {
+            BridgeStateRepository.update(immediate = true) {
                 it.copy(statusNote = "Chưa cấp đủ quyền Bluetooth")
             }
             stopSelf()
@@ -92,7 +107,6 @@ class BridgeForegroundService : Service(), BridgeEventListener {
         }
 
         startAsForeground()
-
         bleEngine.start()
         if (hasHealthSensorPermission()) {
             healthTracker.start()
@@ -100,6 +114,7 @@ class BridgeForegroundService : Service(), BridgeEventListener {
 
         when (intent?.action) {
             ACTION_RESTART_ADVERTISING -> bleEngine.restartAdvertising()
+            ACTION_RESUBSCRIBE_ANCS -> bleEngine.resubscribeAncs()
             ACTION_REFRESH_BONDED -> bleEngine.refreshBondedDevices()
             ACTION_CONNECT_ADDRESS -> {
                 intent.getStringExtra(EXTRA_ADDRESS)?.let { bleEngine.connectToBondedDevice(it) }
@@ -109,10 +124,10 @@ class BridgeForegroundService : Service(), BridgeEventListener {
                 val positive = intent.getBooleanExtra(NotificationActionReceiver.EXTRA_POSITIVE, true)
                 if (uid != -1) {
                     bleEngine.performAncsAction(uid, positive)
-                    if (BridgeStateRepository.state.value.activeIncomingCall?.uid == uid) {
-                        BridgeStateRepository.update { it.copy(activeIncomingCall = null) }
+                    if (BridgeStateRepository.current.activeIncomingCall?.uid == uid) {
+                        BridgeStateRepository.update(immediate = true) { it.copy(activeIncomingCall = null) }
                     }
-                    NotificationManagerCompat.from(this).cancel(uid)
+                    notifManager.cancel(uid)
                 }
             }
             ACTION_AMS_CMD -> {
@@ -123,7 +138,7 @@ class BridgeForegroundService : Service(), BridgeEventListener {
             ACTION_SYNC_HEALTH -> healthTracker.forcePushNow()
             ACTION_FIND_PHONE -> {
                 val startFinding = intent.getBooleanExtra(EXTRA_FIND_START, true)
-                BridgeStateRepository.update { it.copy(isFindingPhone = startFinding) }
+                BridgeStateRepository.update(immediate = true) { it.copy(isFindingPhone = startFinding) }
                 bleEngine.sendPhoneCommand(if (startFinding) "FIND_PHONE" else "STOP_FIND")
             }
         }
@@ -134,6 +149,7 @@ class BridgeForegroundService : Service(), BridgeEventListener {
     override fun onDestroy() {
         healthTracker.stop()
         bleEngine.stop()
+        bgThread.quitSafely()
         super.onDestroy()
     }
 
@@ -141,11 +157,10 @@ class BridgeForegroundService : Service(), BridgeEventListener {
 
     @SuppressLint("MissingPermission")
     override fun onIosNotificationPosted(notification: IosNotification, isPreExisting: Boolean) {
-        val state = BridgeStateRepository.state.value
+        val state = BridgeStateRepository.current
         val isCall = notification.categoryId == AncsNotificationEvent.CATEGORY_INCOMING_CALL
 
         if (isPreExisting && state.skipPreExistingNotifications && !isCall) {
-            // Still visible inside the in-app Inbox, just don't buzz wrist on initial connect
             return
         }
 
@@ -154,32 +169,30 @@ class BridgeForegroundService : Service(), BridgeEventListener {
         val openAppIntent = PendingIntent.getActivity(
             this,
             notification.uid,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val channelId = if (isCall) CHANNEL_CALLS else CHANNEL_ALERTS
-        val builder = NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+        val bodyText = buildString {
+            if (notification.subtitle.isNotBlank()) append(notification.subtitle).append('\n')
+            append(notification.message)
+        }.trim()
+
+        val builder = Notification.Builder(this, channelId)
+            .setSmallIcon(R.drawable.ic_notif_bridge)
             .setContentTitle("${notification.appName}: ${notification.title}")
             .setContentText(notification.message.ifBlank { notification.subtitle })
-            .setStyle(
-                NotificationCompat.BigTextStyle()
-                    .bigText(
-                        buildString {
-                            if (notification.subtitle.isNotBlank()) append(notification.subtitle).append('\n')
-                            append(notification.message)
-                        }.trim()
-                    )
-            )
+            .setStyle(Notification.BigTextStyle().bigText(bodyText))
+            .setCategory(if (isCall) Notification.CATEGORY_CALL else Notification.CATEGORY_MESSAGE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setWhen(notification.timestampMs)
+            .setShowWhen(true)
             .setContentIntent(openAppIntent)
             .setAutoCancel(!isCall)
             .setOngoing(isCall)
-            .setPriority(if (isCall) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH)
-
-        if (isCall) {
-            builder.setCategory(NotificationCompat.CATEGORY_CALL)
-        }
 
         if (notification.hasPositiveAction) {
             val posIntent = PendingIntent.getBroadcast(
@@ -191,7 +204,7 @@ class BridgeForegroundService : Service(), BridgeEventListener {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            builder.addAction(0, notification.positiveLabel, posIntent)
+            builder.addAction(Notification.Action.Builder(null, notification.positiveLabel, posIntent).build())
         }
 
         if (notification.hasNegativeAction) {
@@ -204,15 +217,27 @@ class BridgeForegroundService : Service(), BridgeEventListener {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            builder.addAction(0, notification.negativeLabel, negIntent)
+            builder.addAction(Notification.Action.Builder(null, notification.negativeLabel, negIntent).build())
         }
 
-        NotificationManagerCompat.from(this).notify(notification.uid, builder.build())
+        notifManager.notify(notification.uid, builder.build())
+        wakeScreenBriefly(isCall)
         vibrateForAlert(isCall)
+
+        if (isCall) {
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    }
+                )
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onIosNotificationRemoved(uid: Int) {
-        NotificationManagerCompat.from(this).cancel(uid)
+        notifManager.cancel(uid)
     }
 
     private fun startAsForeground() {
@@ -223,48 +248,56 @@ class BridgeForegroundService : Service(), BridgeEventListener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notif = NotificationCompat.Builder(this, CHANNEL_STATUS)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+        val notif = Notification.Builder(this, CHANNEL_STATUS)
+            .setSmallIcon(R.drawable.ic_notif_bridge)
             .setContentTitle("Watch6 iOS Bridge")
-            .setContentText("Đang duy trì kết nối BLE với iPhone")
+            .setContentText("Đang giữ kết nối BLE mượt mà với iPhone")
             .setOngoing(true)
-            .setSilent(true)
             .setContentIntent(openAppIntent)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val type = if (hasBluetoothPermissions()) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            } else {
-                0
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && type != 0) {
-                startForeground(FOREGROUND_ID, notif, type)
-            } else {
-                startForeground(FOREGROUND_ID, notif)
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && hasBluetoothPermissions()) {
+            startForeground(FOREGROUND_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
             startForeground(FOREGROUND_ID, notif)
         }
     }
 
     private fun createChannels() {
-        val mgr = getSystemService(NotificationManager::class.java)
-        mgr.createNotificationChannel(
-            NotificationChannel(CHANNEL_STATUS, "Trạng thái kết nối iPhone", NotificationManager.IMPORTANCE_LOW)
-        )
-        mgr.createNotificationChannel(
-            NotificationChannel(CHANNEL_ALERTS, "Thông báo iPhone (Zalo, SMS...)", NotificationManager.IMPORTANCE_HIGH).apply {
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 180, 90, 180)
+        notifManager.createNotificationChannel(
+            NotificationChannel(CHANNEL_STATUS, "Trạng thái kết nối iPhone", NotificationManager.IMPORTANCE_LOW).apply {
+                setShowBadge(false)
             }
         )
-        mgr.createNotificationChannel(
+        notifManager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ALERTS, "Thông báo iPhone (Nhanh)", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Đổ chuông và rung ngay khi iPhone có thông báo mới"
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 180, 80, 180)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+        )
+        notifManager.createNotificationChannel(
             NotificationChannel(CHANNEL_CALLS, "Cuộc gọi đến iPhone", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Cảnh báo cuộc gọi đến từ iPhone"
                 enableVibration(true)
-                vibrationPattern = longArrayOf(0, 400, 250, 400, 250, 400)
+                vibrationPattern = longArrayOf(0, 400, 220, 400, 220, 400)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
         )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun wakeScreenBriefly(isCall: Boolean) {
+        try {
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP or PowerManager.ON_AFTER_RELEASE,
+                "watch6bridge:alertWake"
+            )
+            wl.acquire(if (isCall) 5000L else 3000L)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun vibrateForAlert(isCall: Boolean) {
@@ -276,7 +309,7 @@ class BridgeForegroundService : Service(), BridgeEventListener {
                 getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             } ?: return
 
-            val pattern = if (isCall) longArrayOf(0, 350, 200, 350, 200, 350) else longArrayOf(0, 160, 80, 160)
+            val pattern = if (isCall) longArrayOf(0, 350, 180, 350, 180, 350) else longArrayOf(0, 160, 70, 160)
             vibrator.vibrate(VibrationEffect.createWaveform(pattern, -1))
         } catch (_: Throwable) {
         }
@@ -284,23 +317,23 @@ class BridgeForegroundService : Service(), BridgeEventListener {
 
     private fun hasBluetoothPermissions(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
-                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
+                checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) == PackageManager.PERMISSION_GRANTED
         } else {
             true
         }
     }
 
     private fun hasHealthSensorPermission(): Boolean {
-        val body = ContextCompat.checkSelfPermission(this, Manifest.permission.BODY_SENSORS) == PackageManager.PERMISSION_GRANTED
-        val activity = ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
-        val heart = ContextCompat.checkSelfPermission(this, "android.permission.health.READ_HEART_RATE") == PackageManager.PERMISSION_GRANTED
+        val body = checkSelfPermission(Manifest.permission.BODY_SENSORS) == PackageManager.PERMISSION_GRANTED
+        val activity = checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
+        val heart = checkSelfPermission("android.permission.health.READ_HEART_RATE") == PackageManager.PERMISSION_GRANTED
         return body || activity || heart
     }
 
     private fun canPostNotifications(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         } else {
             true
         }
@@ -308,12 +341,13 @@ class BridgeForegroundService : Service(), BridgeEventListener {
 
     companion object {
         private const val FOREGROUND_ID = 1001
-        private const val CHANNEL_STATUS = "bridge_status"
-        private const val CHANNEL_ALERTS = "ios_alerts"
-        private const val CHANNEL_CALLS = "ios_calls"
+        private const val CHANNEL_STATUS = "bridge_status_v2"
+        private const val CHANNEL_ALERTS = "ios_alerts_v2"
+        private const val CHANNEL_CALLS = "ios_calls_v2"
 
         const val ACTION_START = "com.nlstudio.watch6bridge.START"
         const val ACTION_RESTART_ADVERTISING = "com.nlstudio.watch6bridge.RESTART_ADV"
+        const val ACTION_RESUBSCRIBE_ANCS = "com.nlstudio.watch6bridge.RESUBSCRIBE_ANCS"
         const val ACTION_REFRESH_BONDED = "com.nlstudio.watch6bridge.REFRESH_BONDED"
         const val ACTION_CONNECT_ADDRESS = "com.nlstudio.watch6bridge.CONNECT_ADDR"
         const val ACTION_PERFORM_ANCS = "com.nlstudio.watch6bridge.PERFORM_ANCS"
@@ -331,7 +365,7 @@ class BridgeForegroundService : Service(), BridgeEventListener {
                 this.action = action
                 configure()
             }
-            ContextCompat.startForegroundService(context, intent)
+            context.startForegroundService(intent)
         }
     }
 }

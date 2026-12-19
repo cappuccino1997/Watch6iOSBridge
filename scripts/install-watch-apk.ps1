@@ -107,6 +107,8 @@ foreach ($p in $perms) {
     & $adb -s $targetSerial shell pm grant $pkg $p 2>$null
 }
 & $adb -s $targetSerial shell dumpsys deviceidle whitelist "+$pkg" | Out-Null
+Write-Host "Dang bien dich AOT (speed) toi uu hoa native ARM64 tren dong ho..." -ForegroundColor Cyan
+& $adb -s $targetSerial shell cmd package compile -m speed -f $pkg | Out-Null
 
 Write-Host "Dang mo ung dung Watch6 iOS Bridge tren dong ho..." -ForegroundColor Cyan
 & $adb -s $targetSerial shell input keyevent KEYCODE_WAKEUP
