@@ -107,6 +107,9 @@ foreach ($p in $perms) {
     & $adb -s $targetSerial shell pm grant $pkg $p 2>$null
 }
 & $adb -s $targetSerial shell dumpsys deviceidle whitelist "+$pkg" | Out-Null
+& $adb -s $targetSerial shell appops set $pkg SYSTEM_ALERT_WINDOW allow 2>$null
+& $adb -s $targetSerial shell appops set $pkg USE_FULL_SCREEN_INTENT allow 2>$null
+& $adb -s $targetSerial shell settings put system enable_notification_without_tap_or_tilt 1 2>$null
 Write-Host "Dang bien dich AOT (speed) toi uu hoa native ARM64 tren dong ho..." -ForegroundColor Cyan
 & $adb -s $targetSerial shell cmd package compile -m speed -f $pkg | Out-Null
 

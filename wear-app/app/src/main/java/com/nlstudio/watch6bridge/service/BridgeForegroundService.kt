@@ -21,6 +21,8 @@ import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
+import com.nlstudio.watch6bridge.AlertPopupActivity
 import com.nlstudio.watch6bridge.MainActivity
 import com.nlstudio.watch6bridge.R
 import com.nlstudio.watch6bridge.ble.AncsNotificationEvent
@@ -141,6 +143,33 @@ class BridgeForegroundService : Service(), BridgeEventListener {
                 BridgeStateRepository.update(immediate = true) { it.copy(isFindingPhone = startFinding) }
                 bleEngine.sendPhoneCommand(if (startFinding) "FIND_PHONE" else "STOP_FIND")
             }
+            ACTION_LOCAL_TEST_ALERT -> {
+                val delayMs = intent.getLongExtra(EXTRA_DELAY_MS, 0L)
+                val fireTest = Runnable {
+                    val uid = (System.currentTimeMillis() % 100000).toInt()
+                    val testNotif = IosNotification(
+                        uid = uid,
+                        appId = "com.vng.zalo",
+                        appName = "Zalo",
+                        title = "Thông báo từ iPhone",
+                        subtitle = "Watch6 Bridge v2.1",
+                        message = "Hiển thị trực tiếp trên màn hình chờ Galaxy Watch 6 thành công!",
+                        timestampMs = System.currentTimeMillis(),
+                        categoryId = 0,
+                        hasPositiveAction = true,
+                        hasNegativeAction = true,
+                        positiveLabel = "Mở",
+                        negativeLabel = "Xóa"
+                    )
+                    BridgeStateRepository.addNotification(testNotif)
+                    onIosNotificationPosted(testNotif, isPreExisting = false)
+                }
+                if (delayMs > 0L) {
+                    bgHandler.postDelayed(fireTest, delayMs)
+                } else {
+                    fireTest.run()
+                }
+            }
         }
 
         return START_STICKY
@@ -166,6 +195,14 @@ class BridgeForegroundService : Service(), BridgeEventListener {
 
         if (!canPostNotifications()) return
 
+        val popupIntent = AlertPopupActivity.buildIntent(this, notification, isCall)
+        val popupPendingIntent = PendingIntent.getActivity(
+            this,
+            notification.uid + 50000,
+            popupIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val openAppIntent = PendingIntent.getActivity(
             this,
             notification.uid,
@@ -190,6 +227,7 @@ class BridgeForegroundService : Service(), BridgeEventListener {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setWhen(notification.timestampMs)
             .setShowWhen(true)
+            .setFullScreenIntent(popupPendingIntent, true)
             .setContentIntent(openAppIntent)
             .setAutoCancel(!isCall)
             .setOngoing(isCall)
@@ -224,20 +262,19 @@ class BridgeForegroundService : Service(), BridgeEventListener {
         wakeScreenBriefly(isCall)
         vibrateForAlert(isCall)
 
-        if (isCall) {
+        if (state.showWatchfacePopup || isCall) {
             try {
-                startActivity(
-                    Intent(this, MainActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                    }
-                )
-            } catch (_: Throwable) {
+                Log.i("BridgeService", "startActivity AlertPopupActivity uid=${notification.uid}")
+                startActivity(popupIntent)
+            } catch (t: Throwable) {
+                Log.e("BridgeService", "startActivity AlertPopupActivity failed: ${t.message}", t)
             }
         }
     }
 
     override fun onIosNotificationRemoved(uid: Int) {
         notifManager.cancel(uid)
+        AlertPopupActivity.dismissIfShowing(uid)
     }
 
     private fun startAsForeground() {
@@ -355,10 +392,12 @@ class BridgeForegroundService : Service(), BridgeEventListener {
         const val ACTION_SHUTTER = "com.nlstudio.watch6bridge.SHUTTER"
         const val ACTION_SYNC_HEALTH = "com.nlstudio.watch6bridge.SYNC_HEALTH"
         const val ACTION_FIND_PHONE = "com.nlstudio.watch6bridge.FIND_PHONE"
+        const val ACTION_LOCAL_TEST_ALERT = "com.nlstudio.watch6bridge.LOCAL_TEST_ALERT"
 
         const val EXTRA_ADDRESS = "extra_address"
         const val EXTRA_AMS_CMD = "extra_ams_cmd"
         const val EXTRA_FIND_START = "extra_find_start"
+        const val EXTRA_DELAY_MS = "extra_delay_ms"
 
         fun dispatch(context: Context, action: String, configure: Intent.() -> Unit = {}) {
             val intent = Intent(context, BridgeForegroundService::class.java).apply {

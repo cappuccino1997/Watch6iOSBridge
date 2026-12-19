@@ -57,6 +57,7 @@ class IosBleBridgeEngine(
     private val ancsFetchQueue = ArrayDeque<AncsNotificationEvent>()
     private var inFlightAncsEvent: AncsNotificationEvent? = null
     private var lastControlPointWriteUid: Int? = null
+    private var pendingDiscoverRunnable: Runnable? = null
 
     private val gattQueue = ArrayDeque<() -> Unit>()
     private var isGattBusy = false
@@ -145,7 +146,7 @@ class IosBleBridgeEngine(
                     enqueueGatt {
                         if (!gatt.requestMtu(512)) {
                             nextGattOp()
-                            gatt.discoverServices()
+                            scheduleDiscoverServices(gatt, 120L)
                         }
                     }
                     // Follow-up check 4s later in case user taps "Allow" slightly after bond
@@ -330,7 +331,7 @@ class IosBleBridgeEngine(
                     enqueueGatt {
                         if (!gatt.requestMtu(512)) {
                             nextGattOp()
-                            gatt.discoverServices()
+                            scheduleDiscoverServices(gatt, 120L)
                         }
                     }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
@@ -369,8 +370,8 @@ class IosBleBridgeEngine(
 
         override fun onServiceChanged(gatt: BluetoothGatt) {
             bleHandler.post {
-                Log.i(TAG, "GATT onServiceChanged from iPhone — re-discovering ANCS/AMS")
-                subscribeServicesInternal(gatt, rediscover = true)
+                Log.i(TAG, "GATT onServiceChanged from iPhone — debouncing discoverServices")
+                scheduleDiscoverServices(gatt, 300L)
             }
         }
 
@@ -378,7 +379,7 @@ class IosBleBridgeEngine(
             bleHandler.post {
                 Log.i(TAG, "MTU negotiated: $mtu (status=$status)")
                 nextGattOp()
-                gatt.discoverServices()
+                scheduleDiscoverServices(gatt, 120L)
             }
         }
 
@@ -629,6 +630,18 @@ class IosBleBridgeEngine(
                 )
             }
         }
+    }
+
+    private fun scheduleDiscoverServices(gatt: BluetoothGatt, delayMs: Long) {
+        pendingDiscoverRunnable?.let { bleHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingDiscoverRunnable = null
+            if (iphoneGatt === gatt && isStarted) {
+                subscribeServicesInternal(gatt, rediscover = true)
+            }
+        }
+        pendingDiscoverRunnable = r
+        bleHandler.postDelayed(r, delayMs)
     }
 
     private fun subscribeServicesInternal(gatt: BluetoothGatt, rediscover: Boolean) {
@@ -985,8 +998,20 @@ class IosBleBridgeEngine(
                     ancsFetchQueue.removeAll { it.uid == event.uid }
                     if (event.categoryId == AncsNotificationEvent.CATEGORY_INCOMING_CALL) {
                         ancsFetchQueue.addFirst(event)
-                    } else {
+                    } else if (event.isPreExisting) {
+                        // Cap pre-existing backlog on initial connect so 200+ old alerts don't flood BLE
+                        var preCount = 0
+                        for (q in ancsFetchQueue) {
+                            if (q.isPreExisting) preCount++
+                        }
+                        if (preCount >= MAX_PRE_EXISTING_QUEUE) {
+                            val oldestPre = ancsFetchQueue.firstOrNull { it.isPreExisting }
+                            if (oldestPre != null) ancsFetchQueue.remove(oldestPre)
+                        }
                         ancsFetchQueue.addLast(event)
+                    } else {
+                        // Prioritize live alerts ahead of pre-existing backlog
+                        ancsFetchQueue.addFirst(event)
                     }
                     pumpAncsFetchQueue()
                 }
@@ -1210,6 +1235,8 @@ class IosBleBridgeEngine(
     }
 
     private fun clearGattQueue() {
+        pendingDiscoverRunnable?.let { bleHandler.removeCallbacks(it) }
+        pendingDiscoverRunnable = null
         bleHandler.removeCallbacks(gattOpTimeoutRunnable)
         gattQueue.clear()
         isGattBusy = false
@@ -1219,5 +1246,6 @@ class IosBleBridgeEngine(
         private const val TAG = "IosBleBridgeEngine"
         private const val ANCS_FETCH_TIMEOUT_MS = 1800L
         private const val GATT_OP_TIMEOUT_MS = 3500L
+        private const val MAX_PRE_EXISTING_QUEUE = 15
     }
 }

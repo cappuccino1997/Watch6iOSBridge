@@ -76,6 +76,7 @@ class MainActivity : Activity() {
 
     // Inbox refs
     private lateinit var inboxSkipSwitch: Switch
+    private lateinit var inboxPopupSwitch: Switch
     private lateinit var inboxListContainer: LinearLayout
     private var lastInboxRef: List<IosNotification>? = null
 
@@ -133,9 +134,28 @@ class MainActivity : Activity() {
         if (hasCoreBluetoothPermissions()) {
             BridgeForegroundService.dispatch(this, BridgeForegroundService.ACTION_START)
             showScreen(Screen.HOME)
+            handleLaunchExtras(intent)
         } else {
             showPermissionGate()
             requestAllPermissions()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (hasCoreBluetoothPermissions()) {
+            handleLaunchExtras(intent)
+        }
+    }
+
+    private fun handleLaunchExtras(intent: Intent?) {
+        if (intent?.getBooleanExtra("test_watchface_alert", false) == true) {
+            intent.removeExtra("test_watchface_alert")
+            BridgeForegroundService.dispatch(this, BridgeForegroundService.ACTION_LOCAL_TEST_ALERT) {
+                putExtra(BridgeForegroundService.EXTRA_DELAY_MS, 3500L)
+            }
+            moveTaskToBack(true)
         }
     }
 
@@ -386,6 +406,23 @@ class MainActivity : Activity() {
         col.addView(toggleRow)
         col.addView(spacer(6))
 
+        val popupToggleRow = makeCard(COLOR_SURFACE).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        popupToggleRow.addView(makeText("Hiện ra màn hình chờ", 11.5f, Color.WHITE).apply {
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+        })
+        inboxPopupSwitch = Switch(this).apply {
+            isChecked = BridgeStateRepository.current.showWatchfacePopup
+            setOnCheckedChangeListener { _, checked ->
+                BridgeStateRepository.update { it.copy(showWatchfacePopup = checked) }
+            }
+        }
+        popupToggleRow.addView(inboxPopupSwitch)
+        col.addView(popupToggleRow)
+        col.addView(spacer(6))
+
         inboxListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
@@ -516,6 +553,13 @@ class MainActivity : Activity() {
             BridgeForegroundService.dispatch(this, BridgeForegroundService.ACTION_RESUBSCRIBE_ANCS)
         })
         col.addView(spacer(6))
+        col.addView(makeButton("🔔 Thử báo màn hình chờ (3s)", COLOR_ORANGE_DARK, Color.WHITE) {
+            BridgeForegroundService.dispatch(this, BridgeForegroundService.ACTION_LOCAL_TEST_ALERT) {
+                putExtra(BridgeForegroundService.EXTRA_DELAY_MS, 3500L)
+            }
+            moveTaskToBack(true)
+        })
+        col.addView(spacer(6))
         col.addView(makeButton("Phát lại BLE & Làm mới", COLOR_ACCENT, Color.BLACK) {
             BridgeForegroundService.dispatch(this, BridgeForegroundService.ACTION_RESTART_ADVERTISING)
             BridgeForegroundService.dispatch(this, BridgeForegroundService.ACTION_REFRESH_BONDED)
@@ -634,6 +678,9 @@ class MainActivity : Activity() {
             Screen.INBOX -> {
                 if (inboxSkipSwitch.isChecked != state.skipPreExistingNotifications) {
                     inboxSkipSwitch.isChecked = state.skipPreExistingNotifications
+                }
+                if (inboxPopupSwitch.isChecked != state.showWatchfacePopup) {
+                    inboxPopupSwitch.isChecked = state.showWatchfacePopup
                 }
                 if (lastInboxRef !== state.notifications) {
                     lastInboxRef = state.notifications

@@ -61,6 +61,7 @@ data class BridgeUiState(
     val ancsDeliveredCount: Int = 0,
     val ancsLastError: String = "",
     val skipPreExistingNotifications: Boolean = true,
+    val showWatchfacePopup: Boolean = true,
     val activeIncomingCall: IosNotification? = null,
     val notifications: List<IosNotification> = emptyList(),
     val mediaState: MediaTrackState = MediaTrackState(),
